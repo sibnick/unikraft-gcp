@@ -40,6 +40,9 @@
 #include <uk/allocbbuddy.h>
 #include <uk/arch.h>
 #include <uk/arch/time.h>
+#include <uk/arch/ctx.h>
+#include <uk/arch/tls.h>
+#include <uk/atomic.h>
 #include <uk/lcpu.h>
 #include <uk/lcpu/pm.h>
 #include <uk/netdev.h>
@@ -255,13 +258,15 @@ static void mc_seed_static_arp(unsigned int core_id)
 }
 
 /*
- * Scheduler of each CPU, indexed by CPU index. A secondary core
- * writes its own entry when it starts. uk_sched_head is in AP
- * registration order, so a walk by position can hand worker i the
- * scheduler of another CPU. Queue pair i then runs on two cores and
- * the lock-free per-core heap corrupts. [Ticket f47bdd0ed1]
+ * Scheduler of each CPU, indexed by CPU index. The BSP publishes each
+ * entry before releasing the AP. uk_sched_head is in AP registration
+ * order, so a walk by position can hand worker i the scheduler of
+ * another CPU. Queue pair i then runs on two cores and the lock-free
+ * per-core heap corrupts. [Ticket f47bdd0ed1]
  */
 static struct uk_sched *mc_cpu_sched[MC_MAX_WORKERS];
+static void *mc_ap_tls[MC_MAX_WORKERS];
+static void *mc_ap_auxstack[MC_MAX_WORKERS];
 
 static struct uk_sched *mc_get_sched(int idx)
 {
@@ -772,35 +777,52 @@ static __noreturn void worker_thread(void *arg)
 static __noreturn void mc_secondary_entry(void *arg)
 {
 	struct uk_lcpu *this_lcpu = (struct uk_lcpu *)arg;
-	struct uk_alloc *a = uk_alloc_get_default();
 	struct uk_sched *sec_s;
+	struct ukarch_auxspcb *auxspcb;
 	unsigned int cpu;
+	void *tls, *auxstack;
+	__uptr uktlsp, auxsp;
 	int r;
 
 	r = uk_lcpu_init(this_lcpu);
 	if (unlikely(r))
 		uk_lcpu_halt();
 
-	uk_lcpu_enable_irq();
-
-	sec_s = uk_schedcoop_create(a, a, a, a);
-	if (unlikely(!sec_s))
-		uk_lcpu_halt();
-
-	/*
-	 * Publish this scheduler under the CPU that runs it. Worker i
-	 * must run here, not on the core that registered first.
-	 * [Ticket f47bdd0ed1]
-	 */
 	cpu = (unsigned int)uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx);
-	if (cpu < MC_MAX_WORKERS)
-		mc_cpu_sched[cpu] = sec_s;
-	else
+	if (cpu >= MC_MAX_WORKERS) {
 		printf("httpreply-mc: [ERR] cpu %u is outside the worker "
 		       "table (%d)\n", cpu, MC_MAX_WORKERS);
+		uk_lcpu_halt();
+	}
+	sec_s = mc_cpu_sched[cpu];
+	if (unlikely(!sec_s)) {
+		printf("httpreply-mc: [ERR] cpu %u has no scheduler\n", cpu);
+		uk_lcpu_halt();
+	}
+	tls = mc_ap_tls[cpu];
+	auxstack = mc_ap_auxstack[cpu];
+	if (unlikely(!tls || !auxstack)) {
+		printf("httpreply-mc: [ERR] cpu %u has no AP context buffers\n",
+		       cpu);
+		uk_lcpu_halt();
+	}
 
-	uk_sched_register(sec_s);
-	uk_sched_start(sec_s);
+	/* Initialize the preallocated context on this AP. */
+	ukarch_tls_area_init(tls);
+	uktlsp = ukarch_tls_tlsp(tls);
+	uk_lcpu_tlsp_set(uktlsp);
+	auxsp = ukarch_gen_sp(auxstack, 0x800u);
+	ukarch_auxsp_init(auxsp);
+	auxspcb = ukarch_auxsp_get_cb(auxsp);
+	if (unlikely(!auxspcb))
+		uk_lcpu_halt();
+	ukarch_auxspcb_set_uktlsp(auxspcb, uktlsp);
+	uk_lcpu_set_auxsp(auxsp);
+
+	if (unlikely(uk_sched_start(sec_s)))
+		uk_lcpu_halt();
+	uk_dec(&this_lcpu->state);
+	uk_lcpu_enable_irq();
 
 	while (1)
 		uk_sched_yield();
@@ -819,7 +841,12 @@ static void mc_boot_secondary_cores(void)
 
 	for (i = 1; i < MC_MAX_WORKERS && i < CONFIG_UKPLAT_CPU_MAXCOUNT;
 	     i++) {
-		void *stk;
+		struct uk_sched *sec_s;
+		void *stk, *tls, *auxstack;
+
+		mc_cpu_sched[i] = NULL;
+		mc_ap_tls[i] = NULL;
+		mc_ap_auxstack[i] = NULL;
 
 		/* Start only slots that the ACPI MADT registered. */
 		if (!mc_slot_present((int)i))
@@ -834,6 +861,29 @@ static void mc_boot_secondary_cores(void)
 		stk = uk_malloc(a, 16384);
 		if (!stk)
 			continue;
+		memset(stk, 0, 16384);
+		tls = uk_memalign(a, ukarch_tls_area_align(),
+				  ukarch_tls_area_size());
+		if (!tls) {
+			uk_free(a, stk);
+			continue;
+		}
+		auxstack = uk_memalign(a, UKARCH_AUXSP_ALIGN, 0x800u);
+		if (!auxstack) {
+			uk_free(a, tls);
+			uk_free(a, stk);
+			continue;
+		}
+		sec_s = uk_schedcoop_create(a, a, a, a);
+		if (unlikely(!sec_s)) {
+			uk_free(a, auxstack);
+			uk_free(a, tls);
+			uk_free(a, stk);
+			continue;
+		}
+		mc_cpu_sched[i] = sec_s;
+		mc_ap_tls[i] = tls;
+		mc_ap_auxstack[i] = auxstack;
 		ap_idx[num_aps] = i;
 		ap_sp[num_aps] = (__u64)((__uptr)stk + 16384);
 		ap_entry[num_aps] = (__u64)(__uptr)mc_secondary_entry;
@@ -849,38 +899,38 @@ static void mc_boot_secondary_cores(void)
 			printf("httpreply-mc: [ERR] uk_lcpu_start failed: "
 			       "%d\n", rc);
 
-		for (j = 0; j < started; j++) {
+		for (j = 0; j < num_aps; j++) {
+			struct uk_lcpu *lcpu =
+				&uk_pcpuvar_lval(ap_idx[j], uk_lcpus);
 			unsigned long spins;
 			int online = 0;
 
-			/* Bounded wait for the AP to come online */
-			for (spins = 0; spins < 200000000UL; spins++) {
-				if (uk_lcpu_state_is_online(
-					uk_pcpuvar_lval(ap_idx[j], uk_lcpus)
-						.state)) {
-					online = 1;
-					break;
+			if (j < started) {
+				for (spins = 0; spins < 200000000UL; spins++) {
+					if (uk_lcpu_state_is_online(
+						uk_load_n(&lcpu->state))) {
+						online = 1;
+						break;
+					}
+					uk_arch_spinwait();
 				}
-				uk_arch_spinwait();
 			}
-			if (!online) {
-				printf("httpreply-mc: [WARN] lcpu %u did "
-				       "not come online\n",
-				       (unsigned int)ap_idx[j]);
-				continue;
-			}
+			if (j >= started || !online ||
+			    mc_cpu_sched[ap_idx[j]] == NULL) {
+				unsigned int idx = ap_idx[j];
 
-			/* Wait for the AP to publish its own scheduler */
-			for (spins = 0; spins < 200000000UL; spins++) {
-				if (mc_cpu_sched[ap_idx[j]] != NULL)
-					break;
-				uk_arch_spinwait();
+				mc_cpu_sched[idx] = NULL;
+				if (mc_ap_tls[idx]) {
+					uk_free(a, mc_ap_tls[idx]);
+					mc_ap_tls[idx] = NULL;
+				}
+				if (mc_ap_auxstack[idx]) {
+					uk_free(a, mc_ap_auxstack[idx]);
+					mc_ap_auxstack[idx] = NULL;
+				}
+				printf("httpreply-mc: [WARN] lcpu %u failed "
+				       "AP startup; worker skipped\n", idx);
 			}
-			if (mc_cpu_sched[ap_idx[j]] == NULL)
-				printf("httpreply-mc: [WARN] lcpu %u came "
-				       "online but published no "
-				       "scheduler\n",
-				       (unsigned int)ap_idx[j]);
 		}
 	}
 #endif
@@ -1190,9 +1240,8 @@ int main(int argc, char **argv)
 			 */
 			if (mc_slot_present(i))
 				printf("httpreply-mc: [WARN] core %d has no "
-				       "scheduler: worker %d will not run on "
-				       "its own CPU\n", i, i);
-			ws = uk_sched_current();
+				       "scheduler: worker %d skipped\n", i, i);
+			continue;
 		}
 
 		th = uk_sched_thread_create(ws, worker_thread,
