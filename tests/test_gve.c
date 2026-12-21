@@ -109,6 +109,23 @@ static void test_adminq_report_commands(void)
 	assert(gve_stats_report_size(8) == 1544);
 }
 
+static void test_recovery_guard(void)
+{
+	int active = 0;
+	uint32_t before = 7;
+	uint32_t after = 8;
+
+	assert(gve_recovery_enter(&active) == 0);
+	assert(active == 1);
+	assert(gve_recovery_enter(&active) != 0);
+	gve_recovery_exit(&active);
+	assert(active == 0);
+	assert(gve_recovery_enter(&active) == 0);
+	gve_recovery_exit(&active);
+	assert(!gve_recovery_generation_changed(before, before));
+	assert(gve_recovery_generation_changed(before, after));
+}
+
 static void test_gqi_datapath_descriptors(void)
 {
 	union gve_tx_desc tx_desc;
@@ -1121,6 +1138,7 @@ int main(void)
 	test_adminq_configure_resources();
 	test_adminq_create_queues();
 	test_adminq_report_commands();
+	test_recovery_guard();
 	test_gqi_datapath_descriptors();
 	test_dqo_datapath_descriptors();
 	test_dqo_tx_compl_layout();
