@@ -310,6 +310,27 @@ struct gve_adminq_verify_driver_compatibility {
 	uint64_t driver_info_addr;
 } __attribute__((packed));
 
+struct gve_adminq_report_stats {
+	uint64_t stats_report_len;
+	uint64_t stats_report_addr;
+	uint64_t interval;
+} __attribute__((packed));
+
+struct gve_adminq_report_link_speed {
+	uint64_t link_speed_address;
+} __attribute__((packed));
+
+struct gve_stats_entry {
+	uint32_t stat_name;
+	uint32_t queue_id;
+	uint64_t value;
+} __attribute__((packed));
+
+struct gve_stats_report {
+	uint64_t written_count;
+	struct gve_stats_entry stats[];
+} __attribute__((packed));
+
 /*
  * RSS hash-type bit positions, matching the Linux gve driver. The
  * CONFIGURE_RSS hash_types field is a mask of these bits.
@@ -366,6 +387,8 @@ union gve_adminq_command {
 			struct gve_adminq_get_ptype_map get_ptype_map;
 			struct gve_adminq_verify_driver_compatibility verify_driver_compatibility;
 			struct gve_adminq_configure_rss configure_rss;
+			struct gve_adminq_report_stats report_stats;
+			struct gve_adminq_report_link_speed report_link_speed;
 		};
 	} __attribute__((packed));
 	uint8_t reserved[64];
@@ -605,6 +628,10 @@ _Static_assert(sizeof(struct gve_adminq_create_tx_queue) == 48, "create_tx_queue
 _Static_assert(sizeof(struct gve_adminq_create_rx_queue) == 56, "create_rx_queue size");
 _Static_assert(sizeof(struct gve_adminq_configure_rss) == 24, "configure_rss size");
 _Static_assert(sizeof(struct gve_adminq_get_ptype_map) == 16, "get_ptype_map size");
+_Static_assert(sizeof(struct gve_adminq_report_stats) == 24, "report_stats size");
+_Static_assert(sizeof(struct gve_adminq_report_link_speed) == 8, "report_link_speed size");
+_Static_assert(sizeof(struct gve_stats_entry) == 16, "stats entry size");
+_Static_assert(sizeof(struct gve_stats_report) == 8, "stats report header size");
 _Static_assert(sizeof(union gve_adminq_command) == 64, "gve_adminq_command size");
 _Static_assert(sizeof(union gve_tx_desc) == 16, "gve_tx_desc size");
 _Static_assert(sizeof(union gve_rx_data_slot) == 8, "gve_rx_data_slot size");
@@ -703,6 +730,29 @@ static inline void gve_adminq_fill_create_rx_queue(
 	cmd->create_rx_queue.rx_buff_ring_size =
 		__builtin_bswap16(rx_buff_ring_size);
 	cmd->create_rx_queue.enable_rsc = 0;
+}
+
+static inline void gve_adminq_fill_report_stats(
+	union gve_adminq_command *cmd,
+	uint64_t stats_report_len,
+	uint64_t stats_report_addr,
+	uint64_t interval)
+{
+	__builtin_memset(cmd, 0, sizeof(*cmd));
+	cmd->opcode = __builtin_bswap32(GVE_ADMINQ_REPORT_STATS);
+	cmd->report_stats.stats_report_len = __builtin_bswap64(stats_report_len);
+	cmd->report_stats.stats_report_addr = __builtin_bswap64(stats_report_addr);
+	cmd->report_stats.interval = __builtin_bswap64(interval);
+}
+
+static inline void gve_adminq_fill_report_link_speed(
+	union gve_adminq_command *cmd,
+	uint64_t link_speed_address)
+{
+	__builtin_memset(cmd, 0, sizeof(*cmd));
+	cmd->opcode = __builtin_bswap32(GVE_ADMINQ_REPORT_LINK_SPEED);
+	cmd->report_link_speed.link_speed_address =
+		__builtin_bswap64(link_speed_address);
 }
 
 /*
@@ -1031,6 +1081,19 @@ static inline int gve_rx_refill_should_ring(uint32_t unnotified,
 static inline int gve_link_is_up(uint32_t dev_status)
 {
 	return (dev_status & GVE_DEVICE_STATUS_LINK_STATUS_MASK) != 0U;
+}
+
+#define GVE_TX_STATS_PER_QUEUE		6U
+#define GVE_RX_STATS_PER_QUEUE		6U
+#define GVE_STATS_REPORT_INTERVAL_MS	20000ULL
+
+/* Return the DMA region size for the driver and NIC statistics. */
+static inline size_t gve_stats_report_size(uint32_t max_queues)
+{
+	return sizeof(struct gve_stats_report) +
+	       (size_t)max_queues *
+	       (GVE_TX_STATS_PER_QUEUE + GVE_RX_STATS_PER_QUEUE) *
+	       sizeof(struct gve_stats_entry);
 }
 
 /*

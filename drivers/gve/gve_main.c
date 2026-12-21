@@ -193,6 +193,13 @@ struct gve_device {
 	union gve_adminq_command *adminq;
 	uint32_t adminq_prod_cnt;
 
+	/* Device-owned statistics and link-speed report state. */
+	uint8_t *stats_report;
+	uint64_t stats_report_len;
+	uint64_t stats_report_dma;
+	uint64_t link_speed;
+	int stats_report_active;
+
 	enum gve_queue_format queue_format;
 	int has_dqo_rda;
 	int has_dqo_qpl;
@@ -689,6 +696,122 @@ static int gve_adminq_exec(volatile struct gve_registers *reg_bar0,
 	return (status == GVE_ADMINQ_COMMAND_PASSED) ? 0 : -EIO;
 }
 
+static int gve_adminq_report_stats(struct gve_device *gdev,
+				   uint64_t stats_report_len,
+				   uint64_t stats_report_addr,
+				   uint64_t interval)
+{
+	union gve_adminq_command cmd;
+	uint32_t cmd_status = 0;
+	int rc;
+
+	if (!gdev || !gdev->reg_bar0 || !gdev->adminq)
+		return -EINVAL;
+	gve_adminq_fill_report_stats(&cmd, stats_report_len,
+				     stats_report_addr, interval);
+	rc = gve_adminq_exec(gdev->reg_bar0, gdev->adminq,
+			     &gdev->adminq_prod_cnt, &cmd, &cmd_status);
+	uk_pr_info("gve: REPORT_STATS len=%llu addr=%llu interval=%llu rc=%d status=0x%x\n",
+		   (unsigned long long)stats_report_len,
+		   (unsigned long long)stats_report_addr,
+		   (unsigned long long)interval, rc, cmd_status);
+	return rc;
+}
+
+static int gve_adminq_report_link_speed(struct gve_device *gdev)
+{
+	union gve_adminq_command cmd;
+	uint64_t *region;
+	uint64_t region_dma = 0;
+	uint32_t cmd_status = 0;
+	int rc;
+
+	if (!gdev || !gdev->reg_bar0 || !gdev->adminq)
+		return -EINVAL;
+	region = uk_memalign(drv_alloc, GVE_PAGE_SIZE, GVE_PAGE_SIZE);
+	if (!region)
+		return -ENOMEM;
+	memset(region, 0, GVE_PAGE_SIZE);
+	rc = gve_dma_map(region, sizeof(*region), &region_dma);
+	if (rc != 0) {
+		uk_free(drv_alloc, region);
+		return rc;
+	}
+	gve_adminq_fill_report_link_speed(&cmd, region_dma);
+	rc = gve_adminq_exec(gdev->reg_bar0, gdev->adminq,
+			     &gdev->adminq_prod_cnt, &cmd, &cmd_status);
+	if (rc == 0) {
+		gdev->link_speed = bswap64(*region);
+		uk_pr_info("gve: REPORT_LINK_SPEED speed=%llu rc=%d status=0x%x\n",
+			   (unsigned long long)gdev->link_speed, rc, cmd_status);
+	} else {
+		uk_pr_info("gve: REPORT_LINK_SPEED failed rc=%d status=0x%x\n",
+			   rc, cmd_status);
+	}
+	if (rc == -ETIMEDOUT) {
+		uk_pr_err("gve: Link-speed command may still write, leaking its DMA page\n");
+		return rc;
+	}
+	uk_free(drv_alloc, region);
+	return rc;
+}
+
+static int gve_adminq_deconfigure_resources(struct gve_device *gdev)
+{
+	union gve_adminq_command cmd;
+	uint32_t cmd_status = 0;
+	int rc;
+
+	if (!gdev || !gdev->reg_bar0 || !gdev->adminq)
+		return -EINVAL;
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.opcode = bswap32(GVE_ADMINQ_DECONFIGURE_DEVICE_RESOURCES);
+	rc = gve_adminq_exec(gdev->reg_bar0, gdev->adminq,
+			     &gdev->adminq_prod_cnt, &cmd, &cmd_status);
+	uk_pr_info("gve: DECONFIGURE_DEVICE_RESOURCES rc=%d status=0x%x\n",
+		   rc, cmd_status);
+	return rc;
+}
+
+static int gve_stats_report_setup(struct gve_device *gdev)
+{
+	size_t report_len = gve_stats_report_size(GVE_MAX_QUEUES);
+	uint64_t report_dma = 0;
+	int rc;
+
+	if (gdev->stats_report_active)
+		return 0;
+	if (report_len > GVE_PAGE_SIZE)
+		return -EINVAL;
+	if (!gdev->stats_report) {
+		gdev->stats_report = uk_memalign(drv_alloc, GVE_PAGE_SIZE,
+						 GVE_PAGE_SIZE);
+		if (!gdev->stats_report)
+			return -ENOMEM;
+		memset(gdev->stats_report, 0, GVE_PAGE_SIZE);
+	}
+	gdev->stats_report_len = report_len;
+	rc = gve_dma_map(gdev->stats_report, report_len, &report_dma);
+	if (rc != 0) {
+		uk_free(drv_alloc, gdev->stats_report);
+		gdev->stats_report = NULL;
+		gdev->stats_report_len = 0;
+		return rc;
+	}
+	gdev->stats_report_dma = report_dma;
+	rc = gve_adminq_report_stats(gdev, report_len, report_dma,
+				     GVE_STATS_REPORT_INTERVAL_MS);
+	if (rc == 0 || rc == -ETIMEDOUT) {
+		gdev->stats_report_active = 1;
+		return rc;
+	}
+	uk_free(drv_alloc, gdev->stats_report);
+	gdev->stats_report = NULL;
+	gdev->stats_report_len = 0;
+	gdev->stats_report_dma = 0;
+	return rc;
+}
+
 /*
  * Teardown commands. They run on error unwinding and on queue
  * reconfiguration. They return the AdminQ status so the caller can
@@ -1145,6 +1268,13 @@ static int gve_configure_resources(struct gve_device *gdev)
 		uk_pr_info("gve: Continuing with device default RSS (rc=%d)\n",
 			   rss_rc);
 
+	{
+		int stats_rc = gve_stats_report_setup(gdev);
+
+		if (stats_rc != 0)
+			uk_pr_info("gve: Continuing without stats report (rc=%d)\n",
+				   stats_rc);
+	}
 	gdev->resources_configured = 1;
 	return 0;
 
@@ -1723,14 +1853,14 @@ static int gve_netdev_rxq_info_get(struct uk_netdev *dev, uint16_t queue_id,
  * released with destroy_queue set to 0. A registered QPL is always
  * unregistered before its memory returns.
  */
-static void gve_txq_free(struct gve_device *gdev,
-			 struct uk_netdev_tx_queue *txq, int destroy_queue)
+static int gve_txq_free(struct gve_device *gdev,
+			struct uk_netdev_tx_queue *txq, int destroy_queue)
 {
 	struct uk_alloc *a;
 	int rc = 0;
 
 	if (!txq)
-		return;
+		return 0;
 	a = txq->alloc ? txq->alloc : drv_alloc;
 	if (destroy_queue)
 		rc |= gve_adminq_destroy_tx_queue(gdev, txq->qid);
@@ -1748,7 +1878,7 @@ static void gve_txq_free(struct gve_device *gdev,
 		 */
 		uk_pr_err("gve: TX queue qid=%u teardown failed, leaking queue memory\n",
 			  txq->qid);
-		return;
+		return rc;
 	}
 	if (txq->qpl_page_bus)
 		uk_free(a, txq->qpl_page_bus);
@@ -1767,6 +1897,7 @@ static void gve_txq_free(struct gve_device *gdev,
 	if (txq->q_resources)
 		uk_free(a, txq->q_resources);
 	uk_free(a, txq);
+	return 0;
 }
 
 static struct uk_netdev_tx_queue *gve_netdev_txq_configure(
@@ -2039,14 +2170,14 @@ err_free:
  * on the device first, unregister a registered QPL, then free the
  * memory through the queue allocator.
  */
-static void gve_rxq_free(struct gve_device *gdev,
-			 struct uk_netdev_rx_queue *rxq, int destroy_queue)
+static int gve_rxq_free(struct gve_device *gdev,
+			struct uk_netdev_rx_queue *rxq, int destroy_queue)
 {
 	struct uk_alloc *a;
 	int rc = 0;
 
 	if (!rxq)
-		return;
+		return 0;
 	/*
 	 * Silence MSI-X before anything else. The registered ISR holds
 	 * this queue pointer. Disable first so no event can run on the
@@ -2071,7 +2202,7 @@ static void gve_rxq_free(struct gve_device *gdev,
 		 */
 		uk_pr_err("gve: RX queue qid=%u teardown failed, leaking queue memory\n",
 			  rxq->qid);
-		return;
+		return rc;
 	}
 	if (rxq->qpl_page_bus)
 		uk_free(a, rxq->qpl_page_bus);
@@ -2092,6 +2223,7 @@ static void gve_rxq_free(struct gve_device *gdev,
 	if (rxq->q_resources)
 		uk_free(a, rxq->q_resources);
 	uk_free(a, rxq);
+	return 0;
 }
 
 static struct uk_netdev_rx_queue *gve_netdev_rxq_configure(
@@ -2458,6 +2590,13 @@ static int gve_netdev_start(struct uk_netdev *dev)
 		return -ENOLINK;
 	}
 
+	{
+		int speed_rc = gve_adminq_report_link_speed(gdev);
+
+		if (speed_rc != 0)
+			uk_pr_info("gve: Continuing without link speed (rc=%d)\n",
+				   speed_rc);
+	}
 	printf("========================================\n");
 	printf("GATE_GVE_PASS\n");
 	printf("========================================\n");
@@ -2841,6 +2980,94 @@ static int gve_netdev_recv(struct uk_netdev *dev,
 	}
 }
 
+static int gve_stats_report_teardown(struct gve_device *gdev)
+{
+	int rc = 0;
+
+	if (gdev->stats_report_active) {
+		rc = gve_adminq_report_stats(gdev, 0, 0,
+					     GVE_STATS_REPORT_INTERVAL_MS);
+		if (rc == -ETIMEDOUT)
+			return rc;
+		gdev->stats_report_active = 0;
+	}
+	if (gdev->stats_report) {
+		uk_free(drv_alloc, gdev->stats_report);
+		gdev->stats_report = NULL;
+		gdev->stats_report_len = 0;
+		gdev->stats_report_dma = 0;
+	}
+	return rc;
+}
+
+static int gve_netdev_stop(struct uk_netdev *dev)
+{
+	struct gve_device *gdev = to_gvedev(dev);
+	uint32_t q;
+	int rc = 0;
+	int err;
+
+	if (!gdev)
+		return -EINVAL;
+	for (q = 0; q < GVE_MAX_QUEUES; q++) {
+		if (gdev->rxq[q]) {
+			err = gve_rxq_free(gdev, gdev->rxq[q], 1);
+			if (err == 0)
+				gdev->rxq[q] = NULL;
+			else if (rc == 0)
+				rc = err;
+		}
+		if (gdev->txq[q]) {
+			err = gve_txq_free(gdev, gdev->txq[q], 1);
+			if (err == 0)
+				gdev->txq[q] = NULL;
+			else if (rc == 0)
+				rc = err;
+		}
+	}
+
+	err = gve_stats_report_teardown(gdev);
+	if (err != 0 && rc == 0)
+		rc = err;
+
+	/* Never deconfigure resources while a device command may still own them. */
+	if (rc == 0 && gdev->resources_configured) {
+		err = gve_adminq_deconfigure_resources(gdev);
+		if (err == 0) {
+			gdev->resources_configured = 0;
+			if (gdev->counter_array) {
+				uk_free(drv_alloc, gdev->counter_array);
+				gdev->counter_array = NULL;
+			}
+			if (gdev->irq_db_indices) {
+				uk_free(drv_alloc, gdev->irq_db_indices);
+				gdev->irq_db_indices = NULL;
+			}
+			if (gdev->ptype_lut_dqo) {
+				uk_free(drv_alloc, gdev->ptype_lut_dqo);
+				gdev->ptype_lut_dqo = NULL;
+			}
+		} else if (rc == 0) {
+			rc = err;
+		}
+	}
+	gve_msix_teardown(gdev);
+	if (rc == 0)
+		gdev->queue_pairs = 0;
+	return rc;
+}
+
+static int gve_netdev_link_state_get(struct uk_netdev *dev)
+{
+	struct gve_device *gdev = to_gvedev(dev);
+	uint32_t dev_status;
+
+	if (!gdev || !gdev->reg_bar0)
+		return 0;
+	dev_status = bswap32(mmio_read32(&gdev->reg_bar0->device_status));
+	return gve_link_is_up(dev_status) ? 1 : 0;
+}
+
 static const struct uk_netdev_ops gve_netdev_ops = {
 	.probe = gve_netdev_probe,
 	.info_get = gve_netdev_info_get,
@@ -2855,6 +3082,8 @@ static const struct uk_netdev_ops gve_netdev_ops = {
 	.promiscuous_get = gve_netdev_promiscuous_get,
 	.rxq_intr_enable = gve_netdev_rxq_intr_enable,
 	.rxq_intr_disable = gve_netdev_rxq_intr_disable,
+	.stop = gve_netdev_stop,
+	.link_state_get = gve_netdev_link_state_get,
 };
 
 static int gve_add_dev(struct pci_device *pdev)
