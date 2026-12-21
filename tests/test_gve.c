@@ -761,6 +761,41 @@ static void test_rx_refill_doorbell(void)
  * runs report 0x00000004 with the link up. Only
  * GVE_DEVICE_STATUS_LINK_STATUS_MASK decides. Ticket c1a76baff0 L3.
  */
+static void test_msix_targets(void)
+{
+	uint32_t out[GVE_MSIX_MAX_IRQS];
+	int count;
+	int i;
+
+	count = gve_msix_targets(9, "", 4, out);
+	assert(count == 0);
+	for (i = 0; i < 8; i++)
+		assert(out[i] == (uint32_t)(i % 4));
+	assert(out[8] == 0);
+
+	count = gve_msix_targets(9, "0,2, 3", 4, out);
+	assert(count == 3);
+	assert(out[0] == 0 && out[1] == 2 && out[2] == 3);
+	assert(out[3] == 0 && out[4] == 0 && out[5] == 2);
+	assert(out[6] == 3 && out[7] == 0 && out[8] == 0);
+
+	assert(gve_msix_targets(9, "0,4", 4, out) < 0);
+	assert(gve_msix_targets(9, "0,", 4, out) < 0);
+	assert(gve_msix_targets(9, "x", 4, out) < 0);
+	assert(gve_msix_targets(8, "", 4, out) < 0);
+	assert(gve_msix_address_from_id(3) ==
+	       (0xFEE00000ULL | (3ULL << 12)));
+}
+
+static void test_msix_range(void)
+{
+	assert(gve_msix_range_fits(0, 16, 16));
+	assert(gve_msix_range_fits(16, 16, 32));
+	assert(gve_msix_range_fits(32, 0, 32));
+	assert(!gve_msix_range_fits(17, 16, 32));
+	assert(!gve_msix_range_fits(0, 33, 32));
+}
+
 static void test_link_state(void)
 {
 	assert(gve_link_is_up(0x00000004U));	/* passing cloud runs */
@@ -1234,6 +1269,8 @@ int main(void)
 	test_adminq_report_commands();
 	test_recovery_coordinator();
 	test_recovery_guard();
+	test_msix_targets();
+	test_msix_range();
 	test_gqi_datapath_descriptors();
 	test_dqo_datapath_descriptors();
 	test_dqo_tx_compl_layout();

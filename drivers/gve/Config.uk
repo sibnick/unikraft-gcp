@@ -20,6 +20,14 @@ config LIBGVE_RSS
 	help
 		Distribute incoming packets across hardware RX queues.
 
+config LIBGVE_MSIX_LCPU_LIST
+	string "lcpu target list for IO queue MSI-X vectors"
+	default ""
+	help
+		Comma-separated logical CPU targets for IO queue interrupts.
+		An empty list uses modulo targeting. The management vector
+		always targets lcpu 0.
+
 config LIBGVE_TX_CHECKSUM
 	bool "Enable TX checksum offload"
 	default n

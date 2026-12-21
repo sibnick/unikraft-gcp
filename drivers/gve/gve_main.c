@@ -21,6 +21,13 @@
 #include <uk/netdev_driver.h>
 #include <uk/plat/time.h>
 #include <uk/intctlr.h>
+#if CONFIG_LIBUKINTCTLR_APIC
+#include <uk/intctlr/msix.h>
+#endif
+#include <uk/pcpuvar.h>
+#if CONFIG_LIBUKACPI
+#include <uk/acpi/madt.h>
+#endif
 #include <gve.h>
 #include <recovery.h>
 
@@ -50,16 +57,6 @@
  * but the static queue arrays need a compile-time bound. Eight pairs
  * covers every GCP machine size. Ticket a9b1936640.
  */
-#define GVE_MAX_QUEUES		8U
-
-/*
- * Bound on pool irqs: one per notification block plus the mgmt
- * vector, for the largest pair budget the driver can hold. The pool
- * is allocated at probe, so it must not depend on the queue count a
- * caller configures later.
- */
-#define GVE_MSIX_MAX_IRQS	(2U * GVE_MAX_QUEUES + 1U)
-
 static struct uk_alloc *drv_alloc;
 
 /*
@@ -293,6 +290,9 @@ struct gve_device {
 	uint8_t msix_tbl_bir;		/* BAR that holds the table */
 	volatile uint32_t *msix_table;	/* mapped table, or NULL */
 	uint16_t msix_irq_pool[GVE_MSIX_MAX_IRQS];
+	uint64_t msix_msg_addr[GVE_MSIX_MAX_IRQS];
+	uint32_t msix_msg_data[GVE_MSIX_MAX_IRQS];
+	uint32_t msix_lcpu[GVE_MSIX_MAX_IRQS];
 	uint8_t msix_pool_cnt;
 	uint8_t msix_marker_done;	/* gate marker printed once, atomic claim */
 };
@@ -340,6 +340,8 @@ static inline size_t align_up_page(size_t sz)
  * Both refuse a slot that already carries a mapping: a second gVNIC
  * device fails its map instead of clobbering the first window.
  */
+static void gve_unmap_bar(int slot);
+
 #if CONFIG_LIBUKPAGING
 
 /*
@@ -422,6 +424,7 @@ static volatile void *gve_map_bar(uint64_t paddr, int slot)
 				 &mapx);
 	if (rc) {
 		uk_pr_err("gve: BAR slot %d page map failed: %d\n", slot, rc);
+		gve_unmap_bar(slot);
 		return NULL;
 	}
 
@@ -1458,9 +1461,69 @@ static volatile uint32_t *gve_msix_entry(struct gve_device *gdev, uint32_t blk)
  * offset, table size, table offset, and BIR. The walk is bounded:
  * a looping capability list must not hang the probe.
  */
+static int gve_msix_bar_window(struct gve_device *gdev, uint8_t bir,
+			       volatile uint8_t **base, uint32_t *size)
+{
+	switch (bir) {
+	case 0:
+		*base = (volatile uint8_t *)gdev->reg_bar0;
+		*size = (uint32_t)gdev->bar0_size;
+		return 0;
+	case 1:
+		if (!gdev->msix_bar1)
+			return -ENODEV;
+		*base = (volatile uint8_t *)gdev->msix_bar1;
+		*size = (uint32_t)gdev->bar1_size;
+		return 0;
+	case 2:
+		*base = (volatile uint8_t *)gdev->db_bar2;
+		*size = (uint32_t)gdev->bar2_size;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int gve_msix_alloc_vector(uint32_t lcpu, unsigned int *irq,
+				 uint64_t *addr, uint32_t *data)
+{
+#if CONFIG_LIBUKINTCTLR_APIC
+	return uk_intctlr_msix_alloc(lcpu, irq, addr, data);
+#else
+	int rc;
+
+	(void)lcpu;
+	rc = uk_intctlr_irq_alloc(irq, 1);
+	if (rc == 0) {
+		*addr = GVE_MSI_ADDR_LO;
+		*data = 32U + *irq;
+	}
+	return rc;
+#endif
+}
+
+static int gve_msix_free_vector(unsigned int irq)
+{
+#if CONFIG_LIBUKINTCTLR_APIC
+	return uk_intctlr_msix_free(irq);
+#else
+	return uk_intctlr_irq_free(&irq, 1);
+#endif
+}
+
+static uint64_t gve_msix_address(uint32_t lcpu)
+{
+	uint64_t id = uk_pcpuvar_lval(lcpu, uk_pcpuvar_cpu_id);
+
+	if (id == 0 && lcpu != 0)
+		id = lcpu;
+	return gve_msix_address_from_id(id);
+}
+
 static int gve_msix_find_cap(struct pci_device *pdev, uint32_t *cap_off,
 			     uint32_t *tbl_size, uint32_t *tbl_off,
-			     uint8_t *tbl_bir)
+			     uint8_t *tbl_bir, uint32_t *pba_off,
+			     uint8_t *pba_bir)
 {
 	uint32_t status = uk_pci_read_config32(&pdev->addr,
 					       GVE_PCI_CFG_DWORD_STATUS);
@@ -1472,7 +1535,7 @@ static int gve_msix_find_cap(struct pci_device *pdev, uint32_t *cap_off,
 
 	ptr = uk_pci_read_config32(&pdev->addr, GVE_PCI_CAP_LIST_PTR) & 0xffU;
 	for (hops = 0; hops < 48; hops++) {
-		uint32_t ctrl, tblreg;
+		uint32_t ctrl, tblreg, pba_reg;
 
 		if (ptr < 0x40U || (ptr & 0x3U) != 0)
 			break;	/* not a dword-aligned capability offset */
@@ -1481,10 +1544,13 @@ static int gve_msix_find_cap(struct pci_device *pdev, uint32_t *cap_off,
 			ctrl = (idnext >> 16) & 0xffffU;
 			tblreg = uk_pci_read_config32(&pdev->addr,
 						      ptr + GVE_MSIX_DWORD_TBLOFF);
+			pba_reg = uk_pci_read_config32(&pdev->addr, ptr + 8);
 			*cap_off = ptr;
 			*tbl_size = GVE_MSIX_CTRL_SIZE(ctrl);
 			*tbl_off = GVE_MSIX_TBL_OFF(tblreg);
 			*tbl_bir = (uint8_t)GVE_MSIX_TBL_BIR(tblreg);
+			*pba_off = GVE_MSIX_TBL_OFF(pba_reg);
+			*pba_bir = (uint8_t)GVE_MSIX_TBL_BIR(pba_reg);
 			return 0;
 		}
 		ptr = (idnext >> 8) & 0xffU;
@@ -1515,7 +1581,7 @@ static void gve_msix_teardown(struct gve_device *gdev)
 			if (gdev->msix_irq_pool[i] == 0U)
 				continue;
 			irq = gdev->msix_irq_pool[i] - 1U;
-			uk_intctlr_irq_free(&irq, 1);
+			gve_msix_free_vector(irq);
 			gdev->msix_irq_pool[i] = 0U;
 		}
 	}
@@ -1538,10 +1604,18 @@ static void gve_msix_probe_check(struct gve_device *gdev)
 {
 	struct pci_device *pdev = gdev->pdev;
 	unsigned int skipped_irqs[GVE_MSIX_MAX_SKIPPED_IRQS];
-	uint32_t worst_irqs, bar_size, got = 0;
+	uint32_t worst_irqs, got = 0;
 	uint32_t num_skipped = 0;
 	unsigned int irq;
+	uint64_t msg_addr;
+	uint32_t msg_data;
 	uint32_t i, j;
+	uint32_t pba_off;
+	uint8_t pba_bir;
+	volatile uint8_t *table_base;
+	uint32_t table_size;
+	volatile uint8_t *pba_base;
+	uint32_t pba_size;
 
 	gdev->intr_want = gve_intr_policy();
 	if (!gdev->intr_want) {
@@ -1554,33 +1628,24 @@ static void gve_msix_probe_check(struct gve_device *gdev)
 		return;
 	}
 	if (gve_msix_find_cap(pdev, &gdev->msix_cap_off, &gdev->msix_tbl_size,
-			      &gdev->msix_tbl_off, &gdev->msix_tbl_bir) != 0) {
+			      &gdev->msix_tbl_off, &gdev->msix_tbl_bir,
+			      &pba_off, &pba_bir) != 0) {
 		uk_pr_info("gve: no MSI-X capability: RX stays polled\n");
 		return;
 	}
-	if (gdev->msix_tbl_bir == 0U) {
-		bar_size = (uint32_t)gdev->bar0_size;
-		gdev->msix_table = (volatile uint32_t *)
-			((volatile uint8_t *)gdev->reg_bar0 + gdev->msix_tbl_off);
-	} else if (gdev->msix_tbl_bir == 2U) {
-		bar_size = (uint32_t)gdev->bar2_size;
-		gdev->msix_table = (volatile uint32_t *)
-			((volatile uint8_t *)gdev->db_bar2 + gdev->msix_tbl_off);
-	} else if (gdev->msix_tbl_bir == 1U && gdev->msix_bar1 != NULL) {
-		bar_size = (uint32_t)gdev->bar1_size;
-		gdev->msix_table = (volatile uint32_t *)
-			((volatile uint8_t *)gdev->msix_bar1 +
-			 gdev->msix_tbl_off);
-	} else {
-		uk_pr_info("gve: MSI-X table BAR%u is not mapped: RX stays polled\n",
-			   gdev->msix_tbl_bir);
+	if (gve_msix_bar_window(gdev, gdev->msix_tbl_bir,
+				&table_base, &table_size) != 0 ||
+	    gve_msix_bar_window(gdev, pba_bir, &pba_base, &pba_size) != 0) {
+		uk_pr_info("gve: MSI-X Table or PBA BAR is not mapped: RX stays polled\n");
 		return;
 	}
-	if ((uint64_t)gdev->msix_tbl_off +
-	    (uint64_t)gdev->msix_tbl_size * GVE_MSIX_ENTRY_SIZE >
-	    (uint64_t)bar_size) {
-		uk_pr_info("gve: MSI-X table window past BAR%u size: RX stays polled\n",
-			   gdev->msix_tbl_bir);
+	gdev->msix_table = (volatile uint32_t *)(table_base + gdev->msix_tbl_off);
+	if (!gve_msix_range_fits(gdev->msix_tbl_off,
+				 gdev->msix_tbl_size * GVE_MSIX_ENTRY_SIZE,
+				 table_size) ||
+	    !gve_msix_range_fits(pba_off, (gdev->msix_tbl_size + 7U) / 8U,
+				 pba_size)) {
+		uk_pr_info("gve: MSI-X Table or PBA window exceeds its BAR: RX stays polled\n");
 		return;
 	}
 
@@ -1607,13 +1672,13 @@ static void gve_msix_probe_check(struct gve_device *gdev)
 
 	for (i = 0; i < worst_irqs; i++) {
 		for (;;) {
-			if (uk_intctlr_irq_alloc(&irq, 1) != 0) {
+			if (gve_msix_alloc_vector(0, &irq, &msg_addr, &msg_data) != 0) {
 				/* Undo everything this call took:
 				 * pool irqs, skipped irqs, and the enable bit.
 				 * Tickets 0005e7ce7e and d9cdb2c635.
 				 */
 				for (j = 0; j < num_skipped; j++)
-					uk_intctlr_irq_free(&skipped_irqs[j], 1);
+					gve_msix_free_vector(skipped_irqs[j]);
 				gve_msix_teardown(gdev);
 				uk_pr_info("gve: only %u of %u IRQs allocatable: RX stays polled\n",
 					   got, worst_irqs);
@@ -1626,12 +1691,15 @@ static void gve_msix_probe_check(struct gve_device *gdev)
 			 * fails. Immediate free caused an infinite loop
 			 * with first-fit allocators. Ticket d9cdb2c635.
 			 */
-			if (irq >= GVE_MSIX_MIN_IRQ)
+			if (irq >= GVE_MSIX_MIN_IRQ) {
+				gdev->msix_msg_addr[i] = msg_addr;
+				gdev->msix_msg_data[i] = msg_data;
 				break;
+			}
 			if (num_skipped >= GVE_MSIX_MAX_SKIPPED_IRQS) {
-				uk_intctlr_irq_free(&irq, 1);
+				gve_msix_free_vector(irq);
 				for (j = 0; j < num_skipped; j++)
-					uk_intctlr_irq_free(&skipped_irqs[j], 1);
+					gve_msix_free_vector(skipped_irqs[j]);
 				gve_msix_teardown(gdev);
 				uk_pr_info("gve: static IRQ limit exceeded: RX stays polled\n");
 				return;
@@ -1646,7 +1714,7 @@ static void gve_msix_probe_check(struct gve_device *gdev)
 	}
 	/* Free all retained skipped IRQs back to the controller. */
 	for (j = 0; j < num_skipped; j++)
-		uk_intctlr_irq_free(&skipped_irqs[j], 1);
+		gve_msix_free_vector(skipped_irqs[j]);
 	gdev->msix_pool_cnt = (uint8_t)got;
 	gdev->msix_capable = 1;
 	uk_pr_info("gve: MSI-X ready: cap=0x%x, table=%u vectors BAR%u offset=0x%x, %u irqs reserved\n",
@@ -1678,6 +1746,38 @@ static void gve_msix_configure(struct gve_device *gdev)
 		uk_pr_err("gve: %u notification blocks exceed the %u-entry IRQ pool: interrupt RX unavailable\n",
 			  gdev->num_ntfy_blks, gdev->msix_pool_cnt);
 		return;
+	}
+	{
+		uint32_t ncpus = 0;
+		uint32_t i;
+		int targets;
+
+#if CONFIG_LIBUKACPI
+		ncpus = uk_acpi_present_cpu_count;
+#endif
+		if (ncpus == 0) {
+#ifdef CONFIG_UKPLAT_CPU_MAXCOUNT
+			ncpus = CONFIG_UKPLAT_CPU_MAXCOUNT;
+#else
+			ncpus = 1;
+#endif
+		}
+		if (ncpus == 0)
+			ncpus = 1;
+		if ((gdev->num_ntfy_blks & 1U) != 0) {
+			uk_pr_err("gve: odd notification block count: interrupt RX unavailable\n");
+			return;
+		}
+		targets = gve_msix_targets(gdev->num_ntfy_blks + 1U,
+					   CONFIG_LIBGVE_MSIX_LCPU_LIST, ncpus,
+					   gdev->msix_lcpu);
+		if (targets < 0) {
+			uk_pr_info("gve: invalid MSI-X lcpu list, using modulo targets\n");
+			gve_msix_targets(gdev->num_ntfy_blks + 1U, "", ncpus,
+					 gdev->msix_lcpu);
+		}
+		for (i = 0; i <= gdev->num_ntfy_blks; i++)
+			gdev->msix_msg_addr[i] = gve_msix_address(gdev->msix_lcpu[i]);
 	}
 	gve_msix_set_ctrl(gdev, 0, GVE_MSIX_CTRL_MASKALL);
 	gdev->msix_enabled = 1;
@@ -1725,7 +1825,7 @@ static void gve_msix_report_events(struct gve_device *gdev,
 		uk_pr_info("gve: RX MSI-X events q=%u events=%u\n",
 			   rxq->qid, ev);
 		printf("GATE_GVE_MSIX_PASS vector=%u q=%u\n",
-		       gdev->msix_irq_pool[rxq->ntfy_id] - 1U + 32U,
+		       gdev->msix_msg_data[rxq->ntfy_id],
 		       rxq->qid);
 	}
 }
@@ -1775,9 +1875,12 @@ static int gve_netdev_rxq_intr_enable(struct uk_netdev *dev,
 	}
 
 	entry = gve_msix_entry(gdev, queue->ntfy_id);
-	mmio_write32(entry + GVE_MSIX_ENTRY_ADDR_LO / 4U, GVE_MSI_ADDR_LO);
-	mmio_write32(entry + GVE_MSIX_ENTRY_ADDR_HI / 4U, 0U);
-	mmio_write32(entry + GVE_MSIX_ENTRY_DATA / 4U, (uint32_t)(irq + 32U));
+	mmio_write32(entry + GVE_MSIX_ENTRY_ADDR_LO / 4U,
+		     (uint32_t)gdev->msix_msg_addr[queue->ntfy_id]);
+	mmio_write32(entry + GVE_MSIX_ENTRY_ADDR_HI / 4U,
+		     (uint32_t)(gdev->msix_msg_addr[queue->ntfy_id] >> 32));
+	mmio_write32(entry + GVE_MSIX_ENTRY_DATA / 4U,
+		     gdev->msix_msg_data[queue->ntfy_id]);
 	mmio_write32(entry + GVE_MSIX_ENTRY_CTRL / 4U, 0U);	/* unmask */
 
 	queue->irq_db_idx = irqdb;
