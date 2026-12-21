@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-3-Clause
 # Prepare the Unikraft core from the owner fork (github.com/sibnick/unikraft,
-# branch feature/gcp-patches), pinned at commit
-# 399ebe383380786b69b328a480fe7a728771ed88. The fork carries the former
+# branch integration/smp-scalability), pinned at commit
+# 4909fbc09777f0786107f12e9baec69dcab1f9ca. The fork carries the former
 # patches/0001-0007 core patch set as committed history on top of upstream
 # staging, so no patch step runs for the core any more. Fetch by commit
 # hash, same discipline as the other pins. The former 0.21 core patch set is
@@ -26,10 +26,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 UK_DEST="${ROOT_DIR}/.unikraft/unikraft"
-# Owner fork of unikraft. Branch feature/gcp-patches; the hash below is its
-# tip at the time of the fork migration. Push new work to the branch, then
+# Owner fork of unikraft. Branch integration/smp-scalability; the hash below is
+# its tip at the time of the fork migration. Push new work to the branch, then
 # update this hash.
-UK_COMMIT="399ebe383380786b69b328a480fe7a728771ed88"
+UK_COMMIT="4909fbc09777f0786107f12e9baec69dcab1f9ca"
 UK_URL="git@github.com:sibnick/unikraft.git"
 
 LWIP_DEST="${ROOT_DIR}/.unikraft/libs/lwip"
