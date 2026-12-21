@@ -350,6 +350,157 @@ static void test_dqo_tx_compl_layout(void)
 	assert(u.c.id == 0U);
 }
 
+static void make_test_ipv4(uint8_t *frame, uint8_t proto,
+			   uint16_t l4_len, uint8_t ihl_words)
+{
+	uint16_t total_len = (uint16_t)(ihl_words * 4U + l4_len);
+
+	memset(frame, 0, 128);
+	frame[12] = 0x08U;
+	frame[13] = 0x00U;
+	frame[14] = (uint8_t)(0x40U | ihl_words);
+	frame[16] = (uint8_t)(total_len >> 8);
+	frame[17] = (uint8_t)total_len;
+	frame[14U + 9U] = proto;
+}
+
+static void make_test_ipv6(uint8_t *frame, uint8_t proto, uint16_t l4_len)
+{
+	memset(frame, 0, 128);
+	frame[12] = 0x86U;
+	frame[13] = 0xddU;
+	frame[14] = 0x60U;
+	frame[18] = (uint8_t)(l4_len >> 8);
+	frame[19] = (uint8_t)l4_len;
+	frame[20] = proto;
+}
+
+static void test_checksum_tx_descriptors(void)
+{
+	union gve_tx_desc gqi;
+	struct gve_tx_pkt_desc_dqo dqo;
+
+	gve_gqi_fill_tx_pkt_desc_ex(&gqi, 0x4000ULL, 64U, 1, 34U, 16U);
+	assert(gqi.pkt.type_flags == (GVE_TXD_STD | GVE_TXF_L4CSUM));
+	assert(gqi.pkt.l4_hdr_offset == 17U);
+	assert(gqi.pkt.l4_csum_offset == 8U);
+
+	gve_gqi_fill_tx_pkt_desc_ex(&gqi, 0x4000ULL, 64U, 0, 34U, 16U);
+	assert(gqi.pkt.type_flags == GVE_TXD_STD);
+	assert(gqi.pkt.l4_hdr_offset == 0U);
+	assert(gqi.pkt.l4_csum_offset == 0U);
+
+	gve_dqo_fill_tx_pkt_desc_ex(&dqo, 0x4000ULL, 1U, 64U, 1);
+	assert(dqo.checksum_offload_enable == 1U);
+	gve_dqo_fill_tx_pkt_desc_ex(&dqo, 0x4000ULL, 1U, 64U, 0);
+	assert(dqo.checksum_offload_enable == 0U);
+}
+
+static void test_checksum_packet_geometry(void)
+{
+	uint8_t frame[128];
+	struct gve_tx_csum_geom geom;
+
+	make_test_ipv4(frame, 6U, 20U, 5U);
+	assert(gve_packet_csum_geometry(frame, 54U, &geom));
+	assert(geom.l4_hdr_off == 34U && geom.l4_csum_off == 16U);
+
+	make_test_ipv4(frame, 17U, 8U, 5U);
+	assert(gve_packet_csum_geometry(frame, 42U, &geom));
+	assert(geom.l4_hdr_off == 34U && geom.l4_csum_off == 6U);
+
+	make_test_ipv4(frame, 1U, 8U, 5U);
+	assert(gve_packet_csum_geometry(frame, 42U, &geom));
+	assert(geom.l4_hdr_off == 34U && geom.l4_csum_off == 2U);
+
+	/* IPv4 options move the transport header by four bytes. */
+	make_test_ipv4(frame, 6U, 20U, 6U);
+	assert(gve_packet_csum_geometry(frame, 58U, &geom));
+	assert(geom.l4_hdr_off == 38U && geom.l4_csum_off == 16U);
+
+	make_test_ipv6(frame, 6U, 20U);
+	assert(gve_packet_csum_geometry(frame, 74U, &geom));
+	assert(geom.l4_hdr_off == 54U && geom.l4_csum_off == 16U);
+
+	make_test_ipv6(frame, 58U, 8U);
+	assert(gve_packet_csum_geometry(frame, 62U, &geom));
+	assert(geom.l4_hdr_off == 54U && geom.l4_csum_off == 2U);
+
+	make_test_ipv4(frame, 99U, 20U, 5U);
+	assert(!gve_packet_csum_geometry(frame, 54U, &geom));
+	assert(!gve_packet_csum_geometry(frame, 10U, &geom));
+	make_test_ipv4(frame, 6U, 20U, 5U);
+	frame[20] = 0x20U; /* More Fragments: reject TX offload. */
+	assert(!gve_packet_csum_geometry(frame, 54U, &geom));
+	frame[12] = 0U;
+	assert(!gve_packet_csum_geometry(frame, 54U, &geom));
+}
+
+static void test_checksum_rx_validation(void)
+{
+	uint8_t frame[128];
+	struct gve_ptype_lut lut;
+	struct gve_rx_compl_desc_dqo desc;
+	uint16_t raw;
+	uint32_t i;
+
+	make_test_ipv4(frame, 6U, 20U, 5U);
+	raw = __builtin_bswap16(GVE_RXF_IPV4 | GVE_RXF_TCP);
+	assert(gve_gqi_rx_data_valid(raw, 0x1234U, frame, 54U));
+	assert(!gve_gqi_rx_data_valid(raw, 0U, frame, 54U));
+	assert(!gve_gqi_rx_data_valid(__builtin_bswap16(
+			GVE_RXF_IPV4 | GVE_RXF_TCP | GVE_RXF_FRAG),
+			0x1234U, frame, 54U));
+	assert(!gve_gqi_rx_data_valid(__builtin_bswap16(
+			GVE_RXF_IPV4 | GVE_RXF_TCP | GVE_RXF_ERR),
+			0x1234U, frame, 54U));
+
+	make_test_ipv4(frame, 1U, 8U, 5U);
+	raw = __builtin_bswap16(GVE_RXF_IPV4);
+	assert(gve_gqi_rx_data_valid(raw, 0x1234U, frame, 42U));
+	frame[23] = 99U;
+	assert(!gve_gqi_rx_data_valid(raw, 0x1234U, frame, 42U));
+
+	make_test_ipv6(frame, 6U, 20U);
+	raw = __builtin_bswap16(GVE_RXF_IPV6 | GVE_RXF_TCP);
+	assert(gve_gqi_rx_data_valid(raw, 0x1234U, frame, 74U));
+
+	memset(&lut, 0, sizeof(lut));
+	memset(&desc, 0, sizeof(desc));
+	desc.l3_l4_processed = 1U;
+	for (i = 1; i <= 5U; i++) {
+		desc.packet_type = (uint16_t)i;
+		if (i <= 3U) {
+			lut.ptypes[i].l3_type = GVE_L3_TYPE_IPV4;
+			lut.ptypes[i].l4_type = (uint8_t)i + 1U;
+		} else {
+			lut.ptypes[i].l3_type = GVE_L3_TYPE_IPV6;
+			lut.ptypes[i].l4_type = (i == 4U) ?
+				GVE_L4_TYPE_TCP : GVE_L4_TYPE_ICMP;
+		}
+		assert(gve_dqo_rx_data_valid(&desc, &lut));
+	}
+
+	desc.packet_type = 1U;
+	desc.csum_l4_err = 1U;
+	assert(!gve_dqo_rx_data_valid(&desc, &lut));
+	desc.csum_l4_err = 0U;
+	desc.csum_ip_err = 1U;
+	assert(!gve_dqo_rx_data_valid(&desc, &lut));
+	desc.csum_ip_err = 0U;
+	desc.raw_cs_invalid = 1U;
+	assert(!gve_dqo_rx_data_valid(&desc, &lut));
+	desc.raw_cs_invalid = 0U;
+	desc.l3_l4_processed = 0U;
+	assert(!gve_dqo_rx_data_valid(&desc, &lut));
+	desc.l3_l4_processed = 1U;
+	assert(!gve_dqo_rx_data_valid(&desc, NULL));
+
+	desc.packet_type = 4U;
+	desc.ipv6_ex_add = 1U;
+	assert(!gve_dqo_rx_data_valid(&desc, &lut));
+}
+
 static void test_ring_size_validation(void)
 {
 	/* Real GCP devices report 1024 for every ring. */
@@ -1273,6 +1424,9 @@ int main(void)
 	test_msix_range();
 	test_gqi_datapath_descriptors();
 	test_dqo_datapath_descriptors();
+	test_checksum_tx_descriptors();
+	test_checksum_packet_geometry();
+	test_checksum_rx_validation();
 	test_dqo_tx_compl_layout();
 	test_ring_size_validation();
 	test_tx_ring_full_refusal_dqo();
