@@ -53,7 +53,7 @@ if [ -z "${NETSTACK_ROOT:-}" ] || [ ! -d "${NETSTACK_ROOT}/samples/nginx-gcp" ];
 fi
 APP_DIR="${NETSTACK_ROOT}/samples/nginx-gcp"
 INITRD="${APP_DIR}/initrd.cpio"
-if [ ! -s "${INITRD}" ]; then
+if [ ! -s "${INITRD}" ] && [ "${UKG_DIAG:-0}" != "1" ]; then
     echo "[ERROR] ${INITRD} is missing or empty." >&2
     echo "[ERROR] Run samples/nginx-gcp/build_initrd.sh first." >&2
     exit 1
