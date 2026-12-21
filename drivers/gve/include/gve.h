@@ -244,6 +244,8 @@ struct gve_adminq_create_tx_queue {
 
 #define GVE_RAW_ADDRESSING_QPL_ID	0xFFFFFFFFU
 #define GVE_DEFAULT_RX_BUFFER_SIZE	2048U
+#define GVE_MAX_QUEUES			8U
+#define GVE_MSIX_MAX_IRQS		(2U * GVE_MAX_QUEUES + 1U)
 #define GVE_RX_PAD			2U
 #define GVE_RX_BUF_THRESH_DQO		32U
 #define GVE_NUM_PTYPES			1024U
@@ -1258,6 +1260,78 @@ static inline uint32_t gve_ntfy_cap(uint32_t want, uint32_t counters)
  * dispatcher thread, and the stack all run in this unikernel.
  */
 #define GVE_MSI_ADDR_LO			0xfee00000U
+#define GVE_MSIX_XAPIC_ADDR_BASE	0xFEE00000ULL
+
+static inline uint64_t gve_msix_address_from_id(uint64_t apic_id)
+{
+	return GVE_MSIX_XAPIC_ADDR_BASE | (apic_id << 12);
+}
+
+static inline int gve_msix_range_fits(uint32_t off, uint32_t len,
+				      uint32_t bar_size)
+{
+	return off <= bar_size && len <= bar_size - off;
+}
+
+/*
+ * Build a target map for notification blocks and the final mgmt vector.
+ * IO blocks share a target with their queue pair. An empty list uses
+ * modulo targeting. A malformed list returns -1.
+ */
+static inline int gve_msix_targets(uint32_t nvec, const char *lcpu_list,
+				   uint32_t ncpus, uint32_t *out_lcpu)
+{
+	uint32_t targets[GVE_MSIX_MAX_IRQS];
+	uint32_t count = 0;
+	uint32_t pairs;
+	uint32_t q;
+	const char *p = lcpu_list;
+
+	if (!out_lcpu || nvec < 3 || (nvec & 1U) == 0 ||
+	    nvec > GVE_MSIX_MAX_IRQS)
+		return -1;
+	if (ncpus < 1)
+		ncpus = 1;
+	pairs = (nvec - 1U) / 2U;
+	out_lcpu[nvec - 1] = 0;
+	if (!p || *p == '\0') {
+		for (q = 0; q < 2U * pairs; q++)
+			out_lcpu[q] = (q % pairs) % ncpus;
+		return 0;
+	}
+
+	for (;;) {
+		uint32_t val = 0;
+		int digits = 0;
+
+		while (*p == ' ' || *p == '\t')
+			p++;
+		while (*p >= '0' && *p <= '9') {
+			uint32_t digit = (uint32_t)(*p - '0');
+
+			if (val > (UINT32_MAX - digit) / 10U)
+				return -1;
+			val = val * 10U + digit;
+			p++;
+			digits++;
+		}
+		if (digits == 0 || val >= ncpus || count >= GVE_MSIX_MAX_IRQS)
+			return -1;
+		targets[count++] = val;
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (*p == '\0')
+			break;
+		if (*p != ',')
+			return -1;
+		p++;
+		if (*p == '\0')
+			return -1;
+	}
+	for (q = 0; q < 2U * pairs; q++)
+		out_lcpu[q] = targets[(q % pairs) % count];
+	return (int)count;
+}
 
 /*
  * Static platform IRQ boundary (ticket d9cdb2c635).
