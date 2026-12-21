@@ -93,10 +93,26 @@ if [ "${UKG_BENCH}" != "0" ] && [ "${UKG_BENCH}" != "1" ]; then
     echo "[ERROR] UKG_BENCH must be 0 or 1." >&2
     exit 2
 fi
+UKG_DIAG="${UKG_DIAG:-0}"
+if [ "${UKG_DIAG}" != "0" ] && [ "${UKG_DIAG}" != "1" ]; then
+    echo "[ERROR] UKG_DIAG must be 0 or 1." >&2
+    exit 2
+fi
+if [ "${UKG_DIAG}" = "1" ] && [ "${UKG_BENCH}" != "1" ]; then
+    echo "[ERROR] UKG_DIAG requires UKG_BENCH=1." >&2
+    exit 2
+fi
+export NETKRAFT_DIAG=0
 MACHINE_TYPE="${MACHINE_TYPE:-c3-standard-4}"
 if [ "${UKG_BENCH}" = "1" ]; then
     CLIENT_MACHINE="${UKG_CLIENT_MACHINE:-c3-standard-4}"
-    export ROOTFS_DIR="${APP_DIR}/bench-rootfs"
+    if [ "${UKG_DIAG}" = "1" ]; then
+        export ROOTFS_DIR="${APP_DIR}/diag-rootfs"
+        export NETKRAFT_DIAG=1
+        rm -f "${APP_DIR}/initrd.cpio"
+    else
+        export ROOTFS_DIR="${APP_DIR}/bench-rootfs"
+    fi
 else
     CLIENT_MACHINE="${UKG_CLIENT_MACHINE:-e2-small}"
 fi
@@ -105,6 +121,11 @@ WRK_CONNS="${UKG_WRK_CONNS:-256}"
 WRK_DURATION="${UKG_WRK_DURATION:-45}"
 WRK_WARM="${UKG_WRK_WARM:-15}"
 WRK_COOLDOWN="${UKG_WRK_COOLDOWN:-30}"
+WRK_TIMEOUT="${UKG_WRK_TIMEOUT:-2s}"
+if ! printf '%s\n' "${WRK_TIMEOUT}" | grep -Eq '^[0-9]+[smh]$'; then
+    echo "[ERROR] UKG_WRK_TIMEOUT must use s, m, or h units." >&2
+    exit 2
+fi
 WRK_VERSION="${UKG_WRK_VERSION:-4.1.0-4build2}"
 UBUNTU_FAMILY="${UKG_UBUNTU_FAMILY:-ubuntu-2404-lts-amd64}"
 UBUNTU_PROJECT="${UKG_UBUNTU_PROJECT:-ubuntu-os-cloud}"
@@ -160,7 +181,11 @@ CLI_SCRIPT="$(ukg_mk_startup_script "${UKG_RUN}" cli)"
 # Evidence contract wiring, same as the other run scripts.
 # shellcheck disable=SC2034
 if [ "${UKG_BENCH}" = "1" ]; then
-    UKG_GATE="NGINX_NETKRAFT_BENCH"
+    if [ "${UKG_DIAG}" = "1" ]; then
+        UKG_GATE="NGINX_NETKRAFT_DIAG"
+    else
+        UKG_GATE="NGINX_NETKRAFT_BENCH"
+    fi
 else
     UKG_GATE="NGINX_NETKRAFT"
 fi
@@ -190,7 +215,10 @@ echo "Subnet:       ${SUBNET}"
 echo "Image:        family=${UBUNTU_FAMILY} project=${UBUNTU_PROJECT} image=${UBUNTU_IMAGE:-latest}"
 echo "Packages:     curl=${CURL_VERSION} libcurl4t64=${LIBCURL_VERSION}"
 if [ "${UKG_BENCH}" = "1" ]; then
-    echo "wrk:          -t${WRK_THREADS} -c${WRK_CONNS} -d${WRK_DURATION}s --latency"
+    echo "wrk:          -t${WRK_THREADS} -c${WRK_CONNS} -d${WRK_DURATION}s --latency --timeout ${WRK_TIMEOUT}"
+    if [ "${UKG_DIAG}" = "1" ]; then
+        echo "Diagnostic:   NETKRAFT_DIAG=1, ROOTFS_DIR=${ROOTFS_DIR}"
+    fi
 fi
 echo "Logs:         ${SRV_LOG} ${CLI_LOG} ${COMBINED_LOG}"
 echo "=================================================="
@@ -265,11 +293,24 @@ if ! apt-get install -y -qq -o Acquire::Retries=5 "wrk=@@WRK_VERSION@@"; then
 fi
 dpkg-query -W -f='PKG wrk ${Version}\n' wrk
 echo "WRK_WARM_BEGIN"
-wrk -t4 -c@@CONNS@@ -d@@WARM@@s "http://${TARGET}:${PORT}/" 2>&1 | tee /tmp/ukg-warm.txt
+wrk -t4 -c@@CONNS@@ -d@@WARM@@s --timeout @@TIMEOUT@@ "http://${TARGET}:${PORT}/" 2>&1 | tee /tmp/ukg-warm.txt
 echo "WRK_WARM_END"
 sleep @@COOLDOWN@@
 echo "WRK_MEASURE_BEGIN"
-wrk -t@@THREADS@@ -c@@CONNS@@ -d@@DURATION@@s --latency "http://${TARGET}:${PORT}/" 2>&1 | tee /tmp/ukg-wrk-report.txt
+DIAG_SAMPLE_PID=""
+if [ "@@DIAG@@" = "1" ] && command -v vmstat >/dev/null 2>&1; then
+    vmstat 1 60 > /tmp/ukg-vmstat.txt 2>&1 &
+    DIAG_SAMPLE_PID=$!
+fi
+wrk -t@@THREADS@@ -c@@CONNS@@ -d@@DURATION@@s --latency --timeout @@TIMEOUT@@ "http://${TARGET}:${PORT}/" 2>&1 | tee /tmp/ukg-wrk-report.txt
+if [ -n "${DIAG_SAMPLE_PID}" ]; then
+    kill "${DIAG_SAMPLE_PID}" 2>/dev/null || true
+    wait "${DIAG_SAMPLE_PID}" 2>/dev/null || true
+    cat /tmp/ukg-vmstat.txt
+fi
+if [ "@@DIAG@@" = "1" ]; then
+    cat /proc/loadavg
+fi
 echo "WRK_MEASURE_END"
 RPS=$(awk '/Requests\/sec:/ { v=$2 } END { print v }' /tmp/ukg-wrk-report.txt)
 if ! printf '%s' "${RPS}" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; then
@@ -365,6 +406,8 @@ sed -i \
     -e "s|@@WARM@@|$(ukg_escape_sed "${WRK_WARM}")|g" \
     -e "s|@@COOLDOWN@@|$(ukg_escape_sed "${WRK_COOLDOWN}")|g" \
     -e "s|@@WRK_VERSION@@|$(ukg_escape_sed "${WRK_VERSION}")|g" \
+    -e "s|@@TIMEOUT@@|$(ukg_escape_sed "${WRK_TIMEOUT}")|g" \
+    -e "s|@@DIAG@@|$(ukg_escape_sed "${UKG_DIAG}")|g" \
     "${CLI_SCRIPT}"
 
 # 3. Internal firewall rule. Open only what the gate needs: TCP 80 for
