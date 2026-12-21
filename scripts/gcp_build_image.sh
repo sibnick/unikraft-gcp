@@ -21,7 +21,7 @@ UKG_RUN="${UKG_RUN:-$(ukg_default_run_id)}"
 ukg_validate_run_id "${UKG_RUN}"
 export UKG_RUN
 APP_DIR="${1:-${ROOT_DIR}/samples/helloworld}"
-BUILD_DIR="${APP_DIR}/build"
+BUILD_DIR="${UK_BUILD:-${APP_DIR}/build}"
 DISK_RAW="${BUILD_DIR}/disk.raw"
 IMAGE_NAME="${2:-${UKG_RUN}-img}"
 CMDLINE_ARGS="${3:-}"

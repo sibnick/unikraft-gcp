@@ -109,6 +109,8 @@ if [ "${UKG_BENCH}" = "1" ]; then
     if [ "${UKG_DIAG}" = "1" ]; then
         export ROOTFS_DIR="${APP_DIR}/diag-rootfs"
         export NETKRAFT_DIAG=1
+        export UK_BUILD="${APP_DIR}/build-diag"
+        export UK_CONFIG="${UK_BUILD}/.config"
         # The image builder checks INITRD_SRC before it runs make.
         # Build the diagnostic archive first instead of removing it.
         "${APP_DIR}/build_initrd.sh"
@@ -239,7 +241,7 @@ echo "[INFO] Building server image ${SRV_IMG}..."
 
 # Re-check the generated .config: gcp_build_image.sh keeps an existing
 # .config, so the tracked defconfig alone does not prove what was built.
-BUILT_CONFIG="${APP_DIR}/build/.config"
+BUILT_CONFIG="${UK_BUILD:-${APP_DIR}/build}/.config"
 if [ ! -f "${BUILT_CONFIG}" ]; then
     BUILT_CONFIG="${APP_DIR}/.config"
 fi
