@@ -12,6 +12,12 @@
 #include <string.h>
 #include <assert.h>
 #include <gve.h>
+#include <recovery.h>
+
+struct recovery_mock;
+struct gve_device {
+	struct recovery_mock *mock;
+};
 
 /*
  * Struct layout stays verified by the _Static_assert checks in
@@ -107,6 +113,94 @@ static void test_adminq_report_commands(void)
 	assert(gve_stats_report_size(0) == sizeof(struct gve_stats_report));
 	assert(gve_stats_report_size(1) == 200);
 	assert(gve_stats_report_size(8) == 1544);
+}
+
+struct recovery_mock {
+	int calls[16];
+	int count;
+	int fail_at;
+};
+
+#define MOCK_RECOVERY_OP(name, id) \
+	static int name(struct gve_device *gdev) \
+	{ \
+		struct recovery_mock *mock = gdev->mock; \
+		mock->calls[mock->count++] = id; \
+		return mock->fail_at == id ? -ETIMEDOUT : 0; \
+	}
+
+MOCK_RECOVERY_OP(mock_save, 1)
+MOCK_RECOVERY_OP(mock_reset_wait, 2)
+MOCK_RECOVERY_OP(mock_free, 3)
+MOCK_RECOVERY_OP(mock_reinit, 4)
+MOCK_RECOVERY_OP(mock_configure, 5)
+MOCK_RECOVERY_OP(mock_msix_probe, 6)
+MOCK_RECOVERY_OP(mock_msix_configure, 7)
+MOCK_RECOVERY_OP(mock_recreate, 8)
+MOCK_RECOVERY_OP(mock_start, 9)
+
+static void test_recovery_coordinator(void)
+{
+	struct recovery_mock mock;
+	struct gve_device dev;
+	struct gve_recovery_ops ops = {
+		.save = mock_save,
+		.reset_wait = mock_reset_wait,
+		.free_resources = mock_free,
+		.reinit = mock_reinit,
+		.configure = mock_configure,
+		.msix_probe = mock_msix_probe,
+		.msix_configure = mock_msix_configure,
+		.recreate = mock_recreate,
+		.start = mock_start,
+	};
+	int active = 0;
+	int recovery_rc = 0;
+	uint32_t generation = 10;
+	int i;
+
+	memset(&mock, 0, sizeof(mock));
+	dev.mock = &mock;
+	assert(gve_recovery_run(&ops, &dev, &active, &generation,
+				&recovery_rc, 1) == 0);
+	assert(mock.count == 9);
+	for (i = 0; i < mock.count; i++)
+		assert(mock.calls[i] == i + 1);
+	assert(generation == 11);
+	assert(active == 0);
+	assert(recovery_rc == 0);
+
+	active = 1;
+	mock.count = 0;
+	assert(gve_recovery_run(&ops, &dev, &active, &generation,
+				&recovery_rc, 1) == -EBUSY);
+	assert(mock.count == 0);
+	active = 0;
+
+	mock.fail_at = 2;
+	mock.count = 0;
+	generation = 20;
+	assert(gve_recovery_run(&ops, &dev, &active, &generation,
+				&recovery_rc, 1) == -ETIMEDOUT);
+	assert(generation == 20);
+	assert(active == 0);
+	assert(recovery_rc == -ETIMEDOUT);
+	assert(mock.count == 2);
+
+	mock.fail_at = 6;
+	mock.count = 0;
+	generation = 30;
+	assert(gve_recovery_run(&ops, &dev, &active, &generation,
+				&recovery_rc, 1) == -ETIMEDOUT);
+	assert(generation == 31);
+	assert(mock.count == 6);
+	assert(recovery_rc == -ETIMEDOUT);
+
+	mock.fail_at = 0;
+	mock.count = 0;
+	assert(gve_recovery_run(&ops, &dev, &active, &generation,
+				&recovery_rc, 0) == 0);
+	assert(mock.count == 8);
 }
 
 static void test_recovery_guard(void)
@@ -1138,6 +1232,7 @@ int main(void)
 	test_adminq_configure_resources();
 	test_adminq_create_queues();
 	test_adminq_report_commands();
+	test_recovery_coordinator();
 	test_recovery_guard();
 	test_gqi_datapath_descriptors();
 	test_dqo_datapath_descriptors();

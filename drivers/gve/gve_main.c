@@ -22,6 +22,7 @@
 #include <uk/plat/time.h>
 #include <uk/intctlr.h>
 #include <gve.h>
+#include <recovery.h>
 
 #if CONFIG_LIBUKLIBPARAM
 #include <uk/libparam.h>
@@ -223,6 +224,8 @@ struct gve_device {
 
 	/* Recovery state and device revision for AdminQ reinitialization. */
 	uint32_t recovery_generation;
+	struct gve_saved_queue recovery_saved[GVE_MAX_QUEUES];
+	uint16_t recovery_pairs;
 	int recover_active;
 	int recovery_rc;
 	int reset_request_seen;
@@ -2773,37 +2776,24 @@ static int gve_adminq_reinit(struct gve_device *gdev)
 	return 0;
 }
 
-static int gve_reset_and_recover(struct gve_device *gdev)
+static int gve_recovery_save(struct gve_device *gdev)
 {
-	struct gve_saved_queue saved[GVE_MAX_QUEUES];
-	uint16_t pairs;
-	int was_running;
 	uint32_t q;
-	int rc = 0;
-	int err;
 
-	if (!gdev || !gdev->reg_bar0 || !gdev->adminq)
-		return -EINVAL;
-	if (gve_recovery_enter(&gdev->recover_active) != 0)
-		return -EBUSY;
-	gdev->recovery_rc = -EIO;
-	memset(saved, 0, sizeof(saved));
-	pairs = gdev->queue_pairs ? gdev->queue_pairs : 1U;
-	was_running = gdev->running;
-
-	/* Save queue configuration and stop interrupt delivery. */
+	gdev->recovery_pairs = gdev->queue_pairs ? gdev->queue_pairs : 1U;
+	memset(gdev->recovery_saved, 0, sizeof(gdev->recovery_saved));
 	for (q = 0; q < GVE_MAX_QUEUES; q++) {
 		if (gdev->rxq[q]) {
 			struct uk_netdev_rx_queue *rxq = gdev->rxq[q];
 
-			saved[q].rx_valid = 1;
-			saved[q].rx_alloc = rxq->alloc;
-			saved[q].alloc_rxpkts = rxq->alloc_rxpkts;
-			saved[q].alloc_rxpkts_argp = rxq->alloc_rxpkts_argp;
-			saved[q].callback = rxq->callback;
-			saved[q].callback_cookie = rxq->callback_cookie;
+			gdev->recovery_saved[q].rx_valid = 1;
+			gdev->recovery_saved[q].rx_alloc = rxq->alloc;
+			gdev->recovery_saved[q].alloc_rxpkts = rxq->alloc_rxpkts;
+			gdev->recovery_saved[q].alloc_rxpkts_argp = rxq->alloc_rxpkts_argp;
+			gdev->recovery_saved[q].callback = rxq->callback;
+			gdev->recovery_saved[q].callback_cookie = rxq->callback_cookie;
 #ifdef CONFIG_LIBUKNETDEV_DISPATCHERTHREADS
-			saved[q].s = rxq->s;
+			gdev->recovery_saved[q].s = rxq->s;
 #endif
 			gve_rxq_intr_off(gdev, rxq);
 			rxq->qpl_registered = 0;
@@ -2811,8 +2801,8 @@ static int gve_reset_and_recover(struct gve_device *gdev)
 		if (gdev->txq[q]) {
 			struct uk_netdev_tx_queue *txq = gdev->txq[q];
 
-			saved[q].tx_valid = 1;
-			saved[q].tx_alloc = txq->alloc;
+			gdev->recovery_saved[q].tx_valid = 1;
+			gdev->recovery_saved[q].tx_alloc = txq->alloc;
 			txq->qpl_registered = 0;
 		}
 	}
@@ -2822,14 +2812,15 @@ static int gve_reset_and_recover(struct gve_device *gdev)
 	gdev->queue_pairs = 0;
 	gdev->running = 0;
 	gve_msix_teardown(gdev);
+	return 0;
+}
 
-	err = gve_adminq_reset_and_wait(gdev);
-	if (err != 0) {
-		rc = err;
-		goto out;
-	}
-	/* The reset completed. Old device-owned buffers can be released. */
-	gdev->recovery_generation++;
+static int gve_recovery_free(struct gve_device *gdev)
+{
+	uint32_t q;
+	int rc = 0;
+	int err;
+
 	for (q = 0; q < GVE_MAX_QUEUES; q++) {
 		if (gdev->rxq[q]) {
 			err = gve_rxq_free(gdev, gdev->rxq[q], 0);
@@ -2868,77 +2859,95 @@ static int gve_reset_and_recover(struct gve_device *gdev)
 		gdev->stats_report_len = 0;
 		gdev->stats_report_dma = 0;
 	}
+	return rc;
+}
 
-	err = gve_adminq_reinit(gdev);
-	if (err != 0) {
-		if (rc == 0)
-			rc = err;
-		goto out;
-	}
-	gdev->queue_pairs = pairs;
-	err = gve_configure_resources(gdev);
-	if (err != 0) {
-		if (rc == 0)
-			rc = err;
-		goto out;
-	}
+static int gve_recovery_msix_probe(struct gve_device *gdev)
+{
 	gve_msix_probe_check(gdev);
-	gve_msix_configure(gdev);
+	return 0;
+}
 
-	/* Recreate only queues that existed before the reset. */
-	for (q = 0; q < pairs && q < GVE_MAX_QUEUES; q++) {
-		if (saved[q].rx_valid) {
+static int gve_recovery_msix_configure(struct gve_device *gdev)
+{
+	gve_msix_configure(gdev);
+	return 0;
+}
+
+static int gve_recovery_recreate(struct gve_device *gdev)
+{
+	uint32_t q;
+	int rc = 0;
+
+	for (q = 0; q < gdev->recovery_pairs && q < GVE_MAX_QUEUES; q++) {
+		struct gve_saved_queue *saved = &gdev->recovery_saved[q];
+
+		if (saved->rx_valid) {
 			struct uk_netdev_rxqueue_conf conf;
 			struct uk_netdev_rx_queue *rxq;
 
 			memset(&conf, 0, sizeof(conf));
-			conf.callback = saved[q].callback;
-			conf.callback_cookie = saved[q].callback_cookie;
-			conf.a = saved[q].rx_alloc;
-			conf.alloc_rxpkts = saved[q].alloc_rxpkts;
-			conf.alloc_rxpkts_argp = saved[q].alloc_rxpkts_argp;
+			conf.callback = saved->callback;
+			conf.callback_cookie = saved->callback_cookie;
+			conf.a = saved->rx_alloc;
+			conf.alloc_rxpkts = saved->alloc_rxpkts;
+			conf.alloc_rxpkts_argp = saved->alloc_rxpkts_argp;
 #ifdef CONFIG_LIBUKNETDEV_DISPATCHERTHREADS
-			conf.s = saved[q].s;
+			conf.s = saved->s;
 #endif
 			rxq = gve_netdev_rxq_configure(&gdev->netdev, q, 0, &conf);
-			if (PTRISERR(rxq)) {
-				if (rc == 0)
-					rc = PTR2ERR(rxq);
-				goto out;
-			}
+			if (PTRISERR(rxq))
+				return PTR2ERR(rxq);
 			gdev->netdev._rx_queue[q] = rxq;
 		}
-		if (saved[q].tx_valid) {
+		if (saved->tx_valid) {
 			struct uk_netdev_txqueue_conf conf;
 			struct uk_netdev_tx_queue *txq;
 
 			memset(&conf, 0, sizeof(conf));
-			conf.a = saved[q].tx_alloc;
+			conf.a = saved->tx_alloc;
 			txq = gve_netdev_txq_configure(&gdev->netdev, q, 0, &conf);
-			if (PTRISERR(txq)) {
-				if (rc == 0)
-					rc = PTR2ERR(txq);
-				goto out;
-			}
+			if (PTRISERR(txq))
+				return PTR2ERR(txq);
 			gdev->netdev._tx_queue[q] = txq;
 		}
 	}
+	return rc;
+}
+
+static int gve_recovery_start(struct gve_device *gdev)
+{
+	int old_suppress = gdev->suppress_gate_markers;
+	int rc;
 
 	gdev->recovery_rc = 0;
-	if (was_running) {
-		int old_suppress = gdev->suppress_gate_markers;
-
-		gdev->suppress_gate_markers = 1;
-		err = gve_netdev_start(&gdev->netdev);
-		gdev->suppress_gate_markers = old_suppress;
-		if (err != 0 && rc == 0)
-			rc = err;
-	}
-
-out:
-	gdev->recovery_rc = rc;
-	gve_recovery_exit(&gdev->recover_active);
+	gdev->suppress_gate_markers = 1;
+	rc = gve_netdev_start(&gdev->netdev);
+	gdev->suppress_gate_markers = old_suppress;
 	return rc;
+}
+
+static int gve_reset_and_recover(struct gve_device *gdev)
+{
+	struct gve_recovery_ops ops = {
+		.save = gve_recovery_save,
+		.reset_wait = gve_adminq_reset_and_wait,
+		.free_resources = gve_recovery_free,
+		.reinit = gve_adminq_reinit,
+		.configure = gve_configure_resources,
+		.msix_probe = gve_recovery_msix_probe,
+		.msix_configure = gve_recovery_msix_configure,
+		.recreate = gve_recovery_recreate,
+		.start = gve_recovery_start,
+	};
+	int was_running;
+
+	if (!gdev || !gdev->reg_bar0 || !gdev->adminq)
+		return -EINVAL;
+	was_running = gdev->running;
+	return gve_recovery_run(&ops, gdev, &gdev->recover_active,
+				&gdev->recovery_generation, &gdev->recovery_rc,
+				was_running);
 }
 
 static const struct uk_hwaddr *gve_netdev_hwaddr_get(struct uk_netdev *dev)
