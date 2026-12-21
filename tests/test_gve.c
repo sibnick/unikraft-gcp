@@ -88,6 +88,27 @@ static void test_adminq_create_queues(void)
 	assert(rx_cmd.create_rx_queue.enable_rsc == 0U);
 }
 
+static void test_adminq_report_commands(void)
+{
+	union gve_adminq_command cmd;
+
+	gve_adminq_fill_report_stats(&cmd, 1544, 0x123456789ULL, 20000);
+	assert(__builtin_bswap32(cmd.opcode) == GVE_ADMINQ_REPORT_STATS);
+	assert(__builtin_bswap64(cmd.report_stats.stats_report_len) == 1544);
+	assert(__builtin_bswap64(cmd.report_stats.stats_report_addr) ==
+	       0x123456789ULL);
+	assert(__builtin_bswap64(cmd.report_stats.interval) == 20000);
+
+	gve_adminq_fill_report_link_speed(&cmd, 0x987654321ULL);
+	assert(__builtin_bswap32(cmd.opcode) == GVE_ADMINQ_REPORT_LINK_SPEED);
+	assert(__builtin_bswap64(cmd.report_link_speed.link_speed_address) ==
+	       0x987654321ULL);
+
+	assert(gve_stats_report_size(0) == sizeof(struct gve_stats_report));
+	assert(gve_stats_report_size(1) == 200);
+	assert(gve_stats_report_size(8) == 1544);
+}
+
 static void test_gqi_datapath_descriptors(void)
 {
 	union gve_tx_desc tx_desc;
@@ -1099,6 +1120,7 @@ int main(void)
 {
 	test_adminq_configure_resources();
 	test_adminq_create_queues();
+	test_adminq_report_commands();
 	test_gqi_datapath_descriptors();
 	test_dqo_datapath_descriptors();
 	test_dqo_tx_compl_layout();
