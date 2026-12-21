@@ -685,6 +685,42 @@ static const char *gve_queue_format_name(enum gve_queue_format fmt)
 
 static int gve_reset_and_recover(struct gve_device *gdev);
 
+struct gve_adminq_wait_ctx {
+	struct gve_device *gdev;
+	__nsec deadline;
+	uint32_t event_count;
+};
+
+static uint32_t gve_adminq_wait_event(void *arg)
+{
+	struct gve_adminq_wait_ctx *ctx = arg;
+
+	ctx->event_count = bswap32(mmio_read32(
+		&ctx->gdev->reg_bar0->adminq_event_counter));
+	return ctx->event_count;
+}
+
+static int gve_adminq_wait_expired(void *arg)
+{
+	struct gve_adminq_wait_ctx *ctx = arg;
+
+	return ukplat_monotonic_clock() >= ctx->deadline;
+}
+
+static int gve_adminq_wait_timeout(void *arg)
+{
+	struct gve_adminq_wait_ctx *ctx = arg;
+	int recovery_rc = 0;
+
+	if (!ctx->gdev->recover_active && !ctx->gdev->in_stop) {
+		recovery_rc = gve_reset_and_recover(ctx->gdev);
+		if (recovery_rc != 0)
+			uk_pr_err("gve: Recovery after timeout failed rc=%d\n",
+				  recovery_rc);
+	}
+	return recovery_rc;
+}
+
 static int gve_adminq_exec(struct gve_device *gdev,
 			   const union gve_adminq_command *cmd_in,
 			   uint32_t *status_out)
@@ -703,11 +739,16 @@ static int gve_adminq_exec(struct gve_device *gdev,
 	mask = (GVE_PAGE_SIZE / sizeof(union gve_adminq_command)) - 1U;
 	slot = (*prod_cnt) & mask;
 	uint32_t target;
-	uint32_t ev_cnt = 0;
 	uint32_t status;
 	uint32_t dev_status;
 	int recovery_rc;
-	__nsec deadline;
+	int rc;
+	struct gve_adminq_wait_ctx wait_ctx;
+	struct gve_adminq_wait_ops wait_ops = {
+		.event_count = gve_adminq_wait_event,
+		.expired = gve_adminq_wait_expired,
+		.timeout = gve_adminq_wait_timeout,
+	};
 
 	dev_status = bswap32(mmio_read32(&reg_bar0->device_status));
 	if (dev_status & GVE_DEVICE_STATUS_RESET_MASK) {
@@ -750,27 +791,16 @@ static int gve_adminq_exec(struct gve_device *gdev,
 	 * loop speed or the CPU frequency of a particular machine
 	 * size.
 	 */
-	deadline = ukplat_monotonic_clock() +
-		   ukarch_time_msec_to_nsec(GVE_ADMINQ_TIMEOUT_MSEC);
-	for (;;) {
-		ev_cnt = bswap32(mmio_read32(&reg_bar0->adminq_event_counter));
-		if (ev_cnt == target)
-			break;
-		if (ukplat_monotonic_clock() >= deadline)
-			break;
-		__asm__ __volatile__("pause" ::: "memory");
-	}
-
-	if (ev_cnt != target) {
+	wait_ctx.gdev = gdev;
+	wait_ctx.deadline = ukplat_monotonic_clock() +
+			    ukarch_time_msec_to_nsec(GVE_ADMINQ_TIMEOUT_MSEC);
+	wait_ctx.event_count = 0;
+	rc = gve_adminq_wait(target, &wait_ops, &wait_ctx);
+	if (rc == -ETIMEDOUT) {
 		uk_pr_err("gve: AdminQ timeout after %u ms: doorbell=%u event_counter=%u\n",
-			  (unsigned int)GVE_ADMINQ_TIMEOUT_MSEC, target, ev_cnt);
-		if (!gdev->recover_active && !gdev->in_stop) {
-			recovery_rc = gve_reset_and_recover(gdev);
-			if (recovery_rc != 0)
-				uk_pr_err("gve: Recovery after timeout failed rc=%d\n",
-					  recovery_rc);
-		}
-		return -ETIMEDOUT;
+			  (unsigned int)GVE_ADMINQ_TIMEOUT_MSEC, target,
+			  wait_ctx.event_count);
+		return rc;
 	}
 
 	status = bswap32(adminq[slot].status);

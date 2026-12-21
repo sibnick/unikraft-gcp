@@ -220,6 +220,76 @@ static void test_recovery_guard(void)
 	assert(gve_recovery_generation_changed(before, after));
 }
 
+struct adminq_wait_mock {
+	uint32_t events[4];
+	int reads;
+	int expire_after;
+	int timeouts;
+};
+
+static uint32_t mock_adminq_event(void *arg)
+{
+	struct adminq_wait_mock *m = arg;
+	uint32_t event = m->events[m->reads < 4 ? m->reads : 3];
+
+	m->reads++;
+	return event;
+}
+
+static int mock_adminq_expired(void *arg)
+{
+	struct adminq_wait_mock *m = arg;
+
+	return m->reads >= m->expire_after;
+}
+
+static int mock_adminq_timeout(void *arg)
+{
+	struct adminq_wait_mock *m = arg;
+
+	m->timeouts++;
+	return -EIO;
+}
+
+static void test_adminq_wait(void)
+{
+	struct adminq_wait_mock mock;
+	struct gve_adminq_wait_ops ops = {
+		.event_count = mock_adminq_event,
+		.expired = mock_adminq_expired,
+		.timeout = mock_adminq_timeout,
+	};
+
+	memset(&mock, 0, sizeof(mock));
+	mock.events[0] = 3U;
+	mock.events[1] = 7U;
+	mock.expire_after = 99;
+	assert(gve_adminq_wait(7U, &ops, &mock) == 0);
+	assert(mock.reads == 2);
+	assert(mock.timeouts == 0);
+
+	memset(&mock, 0, sizeof(mock));
+	mock.events[0] = 3U;
+	mock.expire_after = 2;
+	assert(gve_adminq_wait(7U, &ops, &mock) == -ETIMEDOUT);
+	assert(mock.reads == 2);
+	assert(mock.timeouts == 1);
+
+	/* Completion wins even when the deadline is already expired. */
+	memset(&mock, 0, sizeof(mock));
+	mock.events[0] = 7U;
+	mock.expire_after = 1;
+	assert(gve_adminq_wait(7U, &ops, &mock) == 0);
+	assert(mock.timeouts == 0);
+
+	assert(gve_adminq_wait(7U, NULL, &mock) == -EINVAL);
+	ops.event_count = NULL;
+	assert(gve_adminq_wait(7U, &ops, &mock) == -EINVAL);
+	ops.event_count = mock_adminq_event;
+	ops.expired = NULL;
+	assert(gve_adminq_wait(7U, &ops, &mock) == -EINVAL);
+}
+
 static void test_gqi_datapath_descriptors(void)
 {
 	union gve_tx_desc tx_desc;
@@ -1420,6 +1490,7 @@ int main(void)
 	test_adminq_report_commands();
 	test_recovery_coordinator();
 	test_recovery_guard();
+	test_adminq_wait();
 	test_msix_targets();
 	test_msix_range();
 	test_gqi_datapath_descriptors();
