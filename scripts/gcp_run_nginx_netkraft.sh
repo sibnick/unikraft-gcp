@@ -109,7 +109,9 @@ if [ "${UKG_BENCH}" = "1" ]; then
     if [ "${UKG_DIAG}" = "1" ]; then
         export ROOTFS_DIR="${APP_DIR}/diag-rootfs"
         export NETKRAFT_DIAG=1
-        rm -f "${APP_DIR}/initrd.cpio"
+        # The image builder checks INITRD_SRC before it runs make.
+        # Build the diagnostic archive first instead of removing it.
+        "${APP_DIR}/build_initrd.sh"
     else
         export ROOTFS_DIR="${APP_DIR}/bench-rootfs"
     fi
