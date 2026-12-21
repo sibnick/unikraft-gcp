@@ -5,3 +5,35 @@ config LIBGVE
 	select LIBUKATOMIC
 	help
 		Google Virtual Ethernet (gVNIC) driver for Google Cloud third-generation and newer VMs.
+
+if LIBGVE
+
+config LIBGVE_MAX_QUEUES
+	int "Maximum IO queues per device"
+	default 8
+	help
+		Maximum number of TX and RX queue pairs per device.
+
+config LIBGVE_RSS
+	bool "Hardware Receive Side Scaling (RSS)"
+	default y
+	help
+		Distribute incoming packets across hardware RX queues.
+
+config LIBGVE_TX_CHECKSUM
+	bool "Enable TX checksum offload"
+	default n
+	help
+		Reserved for hardware TX checksum offload. The default keeps
+		software checksum behavior. Implementation is tracked in
+		ticket dec38ff6bc.
+
+config LIBGVE_RX_CHECKSUM
+	bool "Enable RX checksum offload"
+	default n
+	help
+		Reserved for hardware RX checksum offload. The default keeps
+		software checksum behavior. Implementation is tracked in
+		ticket dec38ff6bc.
+
+endif
