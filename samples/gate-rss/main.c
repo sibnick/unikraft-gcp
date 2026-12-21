@@ -121,6 +121,8 @@ struct rss_ctx {
 	uint16_t align;	/* netbuf I/O alignment from info_get */
 	uint16_t encap_tx;	/* tx headroom the device reserves */
 	uint16_t encap_rx;	/* rx headroom the device reserves */
+	int csum_mode;		/* seeded UDP TX and verified RX gate */
+	int csum_error;		/* a checksum or DATA_VALID failure */
 };
 
 /*
@@ -151,6 +153,73 @@ static uint16_t rss_ip_csum(const struct rss_ipv4 *ih)
  * payload kind selects the size: a report carries the count block.
  * Returns the frame length, at least 60 by zero pad.
  */
+/* Return the pseudo-header sum for an IPv4 UDP partial checksum. */
+static uint16_t rss_udp_seed(const struct rss_ipv4 *ip, uint16_t udp_len)
+{
+	const uint8_t *b = (const uint8_t *)ip;
+	uint32_t sum = 0;
+	int i;
+
+	for (i = 0; i < 8; i += 2)
+		sum += (uint32_t)(((uint16_t)b[12 + i] << 8) | b[13 + i]);
+	sum += 17U;
+	sum += udp_len;
+	while (sum >> 16)
+		sum = (sum & 0xffffU) + (sum >> 16);
+	return sum == 0U ? 0xffffU : (uint16_t)sum;
+}
+
+/* Verify a completed UDP checksum, including its pseudo-header. */
+static int rss_udp_verify(const struct rss_ipv4 *ip,
+			  const struct rss_udp *udp, size_t frame_len)
+{
+	const uint8_t *b = (const uint8_t *)udp;
+	const uint8_t *ipb = (const uint8_t *)ip;
+	size_t udp_off = sizeof(struct rss_eth) + sizeof(struct rss_ipv4);
+	uint16_t udp_len = rss_ntohs(udp->len);
+	uint32_t sum = 0;
+	size_t i;
+	int j;
+
+	if (frame_len < udp_off + 8U || udp_len < 8U ||
+	    udp_len > frame_len - udp_off ||
+	    rss_ntohs(ip->tot_len) < 20U + udp_len)
+		return -1;
+	for (j = 0; j < 8; j += 2)
+		sum += (uint32_t)(((uint16_t)ipb[12 + j] << 8) |
+				  ipb[13 + j]);
+	sum += 17U;
+	sum += udp_len;
+	for (i = 0; i < udp_len; i += 2) {
+		uint16_t word = (uint16_t)(b[i] << 8);
+
+		if (i + 1U < udp_len)
+			word |= b[i + 1U];
+		sum += word;
+	}
+	while (sum >> 16)
+		sum = (sum & 0xffffU) + (sum >> 16);
+	return (sum == 0U || sum == 0xffffU) ? 0 : -1;
+}
+
+static int rss_check_rx(struct rss_ctx *c, struct uk_netbuf *nb)
+{
+	struct rss_eth *eth;
+	struct rss_ipv4 *ip;
+	struct rss_udp *udp;
+
+	if (!c->csum_mode)
+		return 0;
+	if (!nb->data || nb->len < sizeof(*eth) + sizeof(*ip) + sizeof(*udp))
+		return -1;
+	if (!(nb->flags & UK_NETBUF_F_DATA_VALID))
+		return -1;
+	eth = (struct rss_eth *)nb->data;
+	ip = (struct rss_ipv4 *)(eth + 1);
+	udp = (struct rss_udp *)(ip + 1);
+	return rss_udp_verify(ip, udp, nb->len);
+}
+
 static size_t rss_build_frame(struct rss_ctx *c, uint8_t *buf,
 			      uint32_t dst_ip, uint16_t sport,
 			      uint16_t dport, uint8_t kind,
@@ -198,6 +267,12 @@ static size_t rss_build_frame(struct rss_ctx *c, uint8_t *buf,
 		rp->queues = rss_htonl(rep->queues);
 	}
 	udp->len = rss_htons((uint16_t)(sizeof(*udp) + pay));
+	if (c->csum_mode) {
+		uint16_t seed = rss_udp_seed(ip,
+					     (uint16_t)(sizeof(*udp) + pay));
+
+		udp->check = rss_htons(seed);
+	}
 
 	len = hlen + pay;
 	return len < 60U ? 60U : len;
@@ -214,6 +289,12 @@ static int rss_tx(struct rss_ctx *c, uint16_t q, uint8_t *buf, size_t len)
 		return -1;
 	memcpy(nb->data, buf, len);
 	nb->len = (uint32_t)len;
+	if (c->csum_mode) {
+		nb->flags |= UK_NETBUF_F_PARTIAL_CSUM;
+		nb->csum_start = sizeof(struct rss_eth) +
+				 sizeof(struct rss_ipv4);
+		nb->csum_offset = 6U; /* offsetof(struct rss_udp, check) */
+	}
 	ret = uk_netdev_tx_one(c->dev, q, nb);
 	if (!uk_netdev_status_successful(ret)) {
 		uk_netbuf_free(nb);
@@ -450,6 +531,8 @@ static int run_server(struct rss_ctx *c)
 				}
 				if (rss_parse(c, nb, &kind, &flow, &seq,
 					      &sport, &src_ip, NULL) == 0) {
+					if (c->csum_mode && rss_check_rx(c, nb) != 0)
+						c->csum_error = 1;
 					if (kind == RSS_KIND_DATA) {
 						perq[q]++;
 						total++;
@@ -519,6 +602,13 @@ static int run_server(struct rss_ctx *c)
 			break;
 	}
 
+	if (c->csum_error) {
+		printf("GATE_FAIL: checksum RX validation failed\n");
+		return 1;
+	}
+	if (c->csum_mode)
+		printf("GATE_CSUM_PASS role=server\n");
+
 	rss_print_perq(perq, c->queues, perq_str, sizeof(perq_str));
 	{
 		int all_used = 1;
@@ -571,6 +661,8 @@ static void cli_poll_queue(struct rss_ctx *c, uint16_t q,
 		}
 		if (rss_parse(c, nb, &kind, &flow, &seq, &sport, &src_ip,
 			      &st->rep) == 0 && src_ip == c->peer_ip) {
+			if (c->csum_mode && rss_check_rx(c, nb) != 0)
+				c->csum_error = 1;
 			if (kind == RSS_KIND_ECHO &&
 			    (seq / c->pkts) < RSS_MAX_FLOWS &&
 			    (seq % c->pkts) < RSS_MAX_PKTS) {
@@ -685,6 +777,13 @@ static int run_client(struct rss_ctx *c)
 		}
 	}
 
+	if (c->csum_error) {
+		printf("GATE_FAIL: checksum RX validation failed\n");
+		return 1;
+	}
+	if (c->csum_mode)
+		printf("GATE_CSUM_PASS role=client\n");
+
 	if (sent > 0 && st.echoed >= (sent * 99U) / 100U) {
 		printf("GATE_RSS_TRAFFIC sent=%u echoed=%u\n", sent,
 		       st.echoed);
@@ -781,6 +880,13 @@ int main(int argc, char *argv[])
 				return 1;
 			}
 			ctx.pkts = (uint16_t)num;
+		} else if (strncmp(argv[i], "csum=", 5) == 0) {
+			if (ukarg_u64(argv[i] + 5, 0, 1, &num) != 0) {
+				printf("GATE_FAIL: bad csum=%s need 0 or 1\n",
+				       argv[i] + 5);
+				return 1;
+			}
+			ctx.csum_mode = (int)num;
 		} else if (strncmp(argv[i], "port=", 5) == 0) {
 			if (ukarg_u64(argv[i] + 5, 1, 65535, &num) != 0) {
 				printf("GATE_FAIL: bad port=%s need 1..65535\n",
@@ -828,8 +934,8 @@ int main(int argc, char *argv[])
 		return 1;
 	}
 
-	printf("rss: role=%s queues=%u flows=%u pkts=%u port=%u\n",
-	       role, ctx.queues, ctx.flows, ctx.pkts, ctx.port);
+	printf("rss: role=%s queues=%u flows=%u pkts=%u port=%u csum=%d\n",
+	       role, ctx.queues, ctx.flows, ctx.pkts, ctx.port, ctx.csum_mode);
 
 	ndevs = uk_netdev_count();
 	if (ndevs == 0) {

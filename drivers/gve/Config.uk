@@ -32,16 +32,14 @@ config LIBGVE_TX_CHECKSUM
 	bool "Enable TX checksum offload"
 	default n
 	help
-		Reserved for hardware TX checksum offload. The default keeps
-		software checksum behavior. Implementation is tracked in
-		ticket dec38ff6bc.
+		Complete partial transport checksums in hardware for DQO and
+		GQI packets. The default keeps software checksum behavior.
 
 config LIBGVE_RX_CHECKSUM
 	bool "Enable RX checksum offload"
 	default n
 	help
-		Reserved for hardware RX checksum offload. The default keeps
-		software checksum behavior. Implementation is tracked in
-		ticket dec38ff6bc.
+		Mark hardware-validated TCP, UDP, and ICMP packets on DQO and
+		GQI receive paths. The default keeps software verification.
 
 endif

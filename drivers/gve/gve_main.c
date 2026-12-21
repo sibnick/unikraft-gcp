@@ -1960,6 +1960,10 @@ static void gve_netdev_info_get(struct uk_netdev *dev,
 	 */
 	if (gdev->msix_capable)
 		dev_info->features |= UK_NETDEV_F_RXQ_INTR;
+#if CONFIG_LIBGVE_TX_CHECKSUM
+	/* NetKraft uses this bit to negotiate TX partial checksums. */
+	dev_info->features |= UK_NETDEV_F_PARTIAL_CSUM;
+#endif
 }
 
 static int gve_netdev_configure(struct uk_netdev *dev,
@@ -3132,6 +3136,34 @@ static void gve_gqi_poll_tx_done(struct uk_netdev_tx_queue *queue)
 		queue->gqi_done = done;
 }
 
+/*
+ * Return 1 when the device must complete a partial TX checksum, 0 when
+ * software checksum handling applies, or a negative error. The copied
+ * packet is the authority for header geometry. Netbuf metadata must
+ * describe the same transport header and checksum field.
+ */
+static int gve_tx_csum_prepare(const struct uk_netbuf *pkt,
+			       const uint8_t *data, uint32_t len,
+			       struct gve_tx_csum_geom *geom)
+{
+#if CONFIG_LIBGVE_TX_CHECKSUM
+	if (!(pkt->flags & UK_NETBUF_F_PARTIAL_CSUM))
+		return 0;
+	if (!gve_packet_csum_geometry(data, len, geom))
+		return -ENOTSUP;
+	if (pkt->csum_start != geom->l4_hdr_off ||
+	    pkt->csum_offset != geom->l4_csum_off)
+		return -EINVAL;
+	return 1;
+#else
+	(void)pkt;
+	(void)data;
+	(void)len;
+	(void)geom;
+	return 0;
+#endif
+}
+
 static int gve_netdev_xmit(struct uk_netdev *dev,
 			   struct uk_netdev_tx_queue *queue,
 			   struct uk_netbuf *pkt)
@@ -3142,6 +3174,8 @@ static int gve_netdev_xmit(struct uk_netdev *dev,
 	uint32_t tot_len;
 	uint32_t padded_len;
 	uint32_t tx_db_idx;
+	struct gve_tx_csum_geom csum_geom = {0};
+	int csum_enable = 0;
 
 	if (!gdev || !queue || !pkt)
 		return -EINVAL;
@@ -3196,12 +3230,16 @@ static int gve_netdev_xmit(struct uk_netdev *dev,
 		if (padded_len != tot_len)
 			memset(dst + tot_len, 0, padded_len - tot_len);
 
+		csum_enable = gve_tx_csum_prepare(pkt, dst, tot_len, &csum_geom);
+		if (csum_enable < 0)
+			return csum_enable;
+
 		gve_dqo_fill_tx_general_ctx_desc(
 			&queue->dqo_tx_ring[ctx_slot].general_ctx);
-		gve_dqo_fill_tx_pkt_desc(&queue->dqo_tx_ring[pkt_slot].pkt,
-					 queue->bounce_dma[pkt_slot],
-					 (uint16_t)pkt_slot,
-					 (uint16_t)padded_len);
+		gve_dqo_fill_tx_pkt_desc_ex(&queue->dqo_tx_ring[pkt_slot].pkt,
+					    queue->bounce_dma[pkt_slot],
+					    (uint16_t)pkt_slot,
+					    (uint16_t)padded_len, csum_enable);
 		__asm__ __volatile__("mfence" ::: "memory");
 
 		queue->dqo_tail += 2U;
@@ -3250,8 +3288,14 @@ static int gve_netdev_xmit(struct uk_netdev *dev,
 		if (padded_len != tot_len)
 			memset(dst + tot_len, 0, padded_len - tot_len);
 
-		gve_gqi_fill_tx_pkt_desc(&queue->gqi_tx_ring[slot], addr,
-					 (uint16_t)padded_len);
+		csum_enable = gve_tx_csum_prepare(pkt, dst, tot_len, &csum_geom);
+		if (csum_enable < 0)
+			return csum_enable;
+
+		gve_gqi_fill_tx_pkt_desc_ex(&queue->gqi_tx_ring[slot], addr,
+					    (uint16_t)padded_len, csum_enable,
+					    csum_geom.l4_hdr_off,
+					    csum_geom.l4_csum_off);
 		__asm__ __volatile__("mfence" ::: "memory");
 
 		queue->gqi_req++;
@@ -3337,6 +3381,12 @@ static int gve_netdev_recv(struct uk_netdev *dev,
 					      (size_t)buf_id * GVE_DEFAULT_RX_BUFFER_SIZE;
 					memcpy(nb->data, src, pkt_len);
 					nb->len = pkt_len;
+#if CONFIG_LIBGVE_RX_CHECKSUM
+					nb->flags &= ~UK_NETBUF_F_DATA_VALID;
+					if (gve_dqo_rx_data_valid(
+						    cdesc, gdev->ptype_lut_dqo))
+						nb->flags |= UK_NETBUF_F_DATA_VALID;
+#endif
 					*pkt = nb;
 				} else {
 					/*
@@ -3413,6 +3463,13 @@ static int gve_netdev_recv(struct uk_netdev *dev,
 					      (size_t)slot * GVE_PAGE_SIZE + GVE_RX_PAD;
 					memcpy(nb->data, src, pkt_len);
 					nb->len = pkt_len;
+#if CONFIG_LIBGVE_RX_CHECKSUM
+					nb->flags &= ~UK_NETBUF_F_DATA_VALID;
+					if (gve_gqi_rx_data_valid(
+						    flags_seq, rdesc->csum,
+						    nb->data, pkt_len))
+						nb->flags |= UK_NETBUF_F_DATA_VALID;
+#endif
 					*pkt = nb;
 				} else {
 					/* Frame exceeds tailroom. Drop it. */

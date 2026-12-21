@@ -261,6 +261,22 @@ struct gve_queue_resources {
 	uint8_t reserved[56];
 } __attribute__((packed, aligned(64)));
 
+enum gve_l3_type {
+	GVE_L3_TYPE_UNKNOWN = 0,
+	GVE_L3_TYPE_OTHER,
+	GVE_L3_TYPE_IPV4,
+	GVE_L3_TYPE_IPV6,
+};
+
+enum gve_l4_type {
+	GVE_L4_TYPE_UNKNOWN = 0,
+	GVE_L4_TYPE_OTHER,
+	GVE_L4_TYPE_TCP,
+	GVE_L4_TYPE_UDP,
+	GVE_L4_TYPE_ICMP,
+	GVE_L4_TYPE_SCTP,
+};
+
 struct gve_ptype_entry {
 	uint8_t l3_type;
 	uint8_t l4_type;
@@ -399,11 +415,12 @@ union gve_adminq_command {
 /* GQI datapath descriptors (big-endian fields) */
 #define GVE_TXF_STD		0x00U
 #define GVE_TXD_STD		GVE_TXF_STD
+#define GVE_TXF_L4CSUM		(1U << 0)
 
 struct gve_tx_pkt_desc {
 	uint8_t type_flags;
-	uint8_t checksum_offset;
 	uint8_t l4_csum_offset;
+	uint8_t l4_hdr_offset;
 	uint8_t desc_cnt;
 	uint16_t len;
 	uint16_t seg_len;
@@ -858,6 +875,17 @@ static inline void gve_dqo_fill_tx_pkt_desc(
 	desc->buf_size = buf_size & 0x3fffU;
 }
 
+static inline void gve_dqo_fill_tx_pkt_desc_ex(
+	struct gve_tx_pkt_desc_dqo *desc,
+	uint64_t buf_addr,
+	uint16_t compl_tag,
+	uint16_t buf_size,
+	int csum_enable)
+{
+	gve_dqo_fill_tx_pkt_desc(desc, buf_addr, compl_tag, buf_size);
+	desc->checksum_offload_enable = csum_enable ? 1U : 0U;
+}
+
 static inline void gve_gqi_fill_tx_pkt_desc(
 	union gve_tx_desc *desc,
 	uint64_t addr,
@@ -869,6 +897,199 @@ static inline void gve_gqi_fill_tx_pkt_desc(
 	desc->pkt.len = __builtin_bswap16(len);
 	desc->pkt.seg_len = __builtin_bswap16(len);
 	desc->pkt.addr = __builtin_bswap64(addr);
+}
+
+static inline void gve_gqi_fill_tx_pkt_desc_ex(
+	union gve_tx_desc *desc,
+	uint64_t addr,
+	uint16_t len,
+	int csum_enable,
+	uint16_t csum_start,
+	uint16_t csum_offset)
+{
+	gve_gqi_fill_tx_pkt_desc(desc, addr, len);
+	if (csum_enable) {
+		desc->pkt.type_flags |= GVE_TXF_L4CSUM;
+		/* GQI stores both offsets in 16-bit words. */
+		desc->pkt.l4_hdr_offset = (uint8_t)(csum_start >> 1);
+		desc->pkt.l4_csum_offset = (uint8_t)(csum_offset >> 1);
+	}
+}
+
+/* Ethernet header length without VLAN tags. */
+#define GVE_ETH_HLEN			14U
+
+/*
+ * Checksum geometry for one contiguous packet. l4_hdr_off is the
+ * transport header offset from the Ethernet frame start. l4_csum_off
+ * is the checksum field offset from the transport header start.
+ */
+struct gve_tx_csum_geom {
+	uint16_t l4_hdr_off;
+	uint16_t l4_csum_off;
+};
+
+static inline int gve_csum_geometry_ipv4(const uint8_t *data, uint32_t len,
+					 uint32_t l3_off,
+					 struct gve_tx_csum_geom *geom)
+{
+	uint32_t ihl, total_len, l4_off, l4_end, field_off, min_len;
+	uint16_t frag;
+	uint8_t proto;
+
+	if (len < l3_off + 20U || (data[l3_off] >> 4) != 4U)
+		return 0;
+	frag = (uint16_t)(((uint16_t)data[l3_off + 6U] << 8) |
+			  data[l3_off + 7U]);
+	if ((frag & 0x3fffU) != 0U)
+		return 0;
+	ihl = (uint32_t)(data[l3_off] & 0x0fU) * 4U;
+	if (ihl < 20U || ihl > len - l3_off)
+		return 0;
+	total_len = ((uint32_t)data[l3_off + 2U] << 8) |
+		    data[l3_off + 3U];
+	if (total_len < ihl || total_len > len - l3_off)
+		return 0;
+
+	proto = data[l3_off + 9U];
+	l4_off = l3_off + ihl;
+	l4_end = l3_off + total_len;
+	if (proto == 6U) {
+		field_off = 16U;
+		min_len = 20U;
+	} else if (proto == 17U) {
+		field_off = 6U;
+		min_len = 8U;
+	} else if (proto == 1U) {
+		field_off = 2U;
+		min_len = 8U;
+	} else {
+		return 0;
+	}
+	if (l4_end < l4_off + min_len ||
+	    l4_off + field_off + 1U >= l4_end)
+		return 0;
+
+	geom->l4_hdr_off = (uint16_t)l4_off;
+	geom->l4_csum_off = (uint16_t)field_off;
+	return 1;
+}
+
+static inline int gve_csum_geometry_ipv6(const uint8_t *data, uint32_t len,
+					 uint32_t l3_off,
+					 struct gve_tx_csum_geom *geom)
+{
+	uint32_t payload_len, l4_off, l4_end, field_off, min_len;
+	uint8_t proto;
+
+	if (len < l3_off + 40U || (data[l3_off] >> 4) != 6U)
+		return 0;
+	payload_len = ((uint32_t)data[l3_off + 4U] << 8) |
+		      data[l3_off + 5U];
+	if (payload_len > len - l3_off - 40U)
+		return 0;
+
+	/* Extension headers and fragments need a separate geometry walk. */
+	proto = data[l3_off + 6U];
+	l4_off = l3_off + 40U;
+	l4_end = l4_off + payload_len;
+	if (proto == 6U) {
+		field_off = 16U;
+		min_len = 20U;
+	} else if (proto == 17U) {
+		field_off = 6U;
+		min_len = 8U;
+	} else if (proto == 58U) {
+		field_off = 2U;
+		min_len = 8U;
+	} else {
+		return 0;
+	}
+	if (l4_end < l4_off + min_len ||
+	    l4_off + field_off + 1U >= l4_end)
+		return 0;
+
+	geom->l4_hdr_off = (uint16_t)l4_off;
+	geom->l4_csum_off = (uint16_t)field_off;
+	return 1;
+}
+
+/*
+ * Parse Ethernet, VLAN, IPv4, and base IPv6 headers. The function
+ * returns 1 only for a complete TCP, UDP, ICMP, or ICMPv6 checksum
+ * field inside the packet. Unsupported or malformed packets return 0.
+ */
+static inline int gve_packet_csum_geometry(const uint8_t *data, uint32_t len,
+					   struct gve_tx_csum_geom *geom)
+{
+	uint32_t l3_off = GVE_ETH_HLEN;
+	uint32_t vlans = 0;
+	uint16_t type;
+
+	if (!data || !geom || len < GVE_ETH_HLEN)
+		return 0;
+	type = (uint16_t)(((uint16_t)data[12] << 8) | data[13]);
+	while (type == 0x8100U || type == 0x88a8U || type == 0x9100U) {
+		if (vlans >= 2U || len < l3_off + 4U)
+			return 0;
+		type = (uint16_t)(((uint16_t)data[l3_off + 2U] << 8) |
+				  data[l3_off + 3U]);
+		l3_off += 4U;
+		vlans++;
+	}
+	if (type == 0x0800U)
+		return gve_csum_geometry_ipv4(data, len, l3_off, geom);
+	if (type == 0x86ddU)
+		return gve_csum_geometry_ipv6(data, len, l3_off, geom);
+	return 0;
+}
+
+/* GQI supplies a partial checksum for an unfragmented IP packet. */
+static inline int gve_gqi_rx_data_valid(uint16_t flags_seq, uint16_t csum,
+					const uint8_t *data, uint32_t len)
+{
+	uint16_t flags = GVE_RXFLG(flags_seq);
+	struct gve_tx_csum_geom geom;
+
+	if (csum == 0U ||
+	    (flags & (GVE_RXF_ERR | GVE_RXF_FRAG)) != 0U ||
+	    (flags & (GVE_RXF_IPV4 | GVE_RXF_IPV6)) == 0U)
+		return 0;
+	return gve_packet_csum_geometry(data, len, &geom);
+}
+
+/* DQO supplies protocol types and checksum status in its completion. */
+static inline int gve_dqo_rx_data_valid(
+	const struct gve_rx_compl_desc_dqo *desc,
+	const struct gve_ptype_lut *lut)
+{
+	const struct gve_ptype_entry *ptype;
+
+	if (!desc || !lut || !desc->l3_l4_processed || desc->rx_error ||
+	    desc->ip_hdr_err || desc->udp_len_err || desc->raw_cs_invalid ||
+	    desc->csum_l4_err || desc->csum_external_ip_err ||
+	    desc->csum_external_udp_err)
+		return 0;
+
+	ptype = &lut->ptypes[desc->packet_type];
+	if (ptype->l3_type == GVE_L3_TYPE_IPV4) {
+		if (desc->csum_ip_err)
+			return 0;
+	} else if (ptype->l3_type == GVE_L3_TYPE_IPV6) {
+		if (desc->ipv6_ex_add)
+			return 0;
+	} else {
+		return 0;
+	}
+
+	switch (ptype->l4_type) {
+	case GVE_L4_TYPE_TCP:
+	case GVE_L4_TYPE_UDP:
+	case GVE_L4_TYPE_ICMP:
+		return 1;
+	default:
+		return 0;
+	}
 }
 
 /*
@@ -886,9 +1107,6 @@ static inline int gve_ring_size_valid(uint16_t cnt)
 {
 	return (cnt != 0U) && (((uint32_t)cnt & ((uint32_t)cnt - 1U)) == 0U);
 }
-
-/* Ethernet header length without VLAN tags. */
-#define GVE_ETH_HLEN			14U
 
 /*
  * Cap the advertised maximum MTU to what one receive buffer can

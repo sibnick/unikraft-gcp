@@ -35,6 +35,11 @@ if ! [[ "${RSS_PAIRS}" =~ ^[1-8]$ ]]; then
 fi
 RSS_FLOWS="${RSS_FLOWS:-48}"
 RSS_PKTS="${RSS_PKTS:-12}"
+CSUM_MODE="${UKG_CSUM:-0}"
+if ! [[ "${CSUM_MODE}" =~ ^[01]$ ]]; then
+    echo "[ERROR] UKG_CSUM must be 0 or 1, got: ${CSUM_MODE}" >&2
+    exit 1
+fi
 
 # Every run uploads a disk image to Cloud Storage. Require the
 # bucket before any billable call. Ticket afc0a00b06.
@@ -86,7 +91,7 @@ echo "Project:      ${GCP_PROJECT}"
 echo "Zone:         ${GCP_ZONE}"
 echo "Machine Type: ${MACHINE_TYPE}"
 echo "Run ID:       ${UKG_RUN}"
-echo "Queue pairs:  ${RSS_PAIRS} flows=${RSS_FLOWS} pkts=${RSS_PKTS}"
+echo "Queue pairs:  ${RSS_PAIRS} flows=${RSS_FLOWS} pkts=${RSS_PKTS} csum=${CSUM_MODE}"
 echo "Server:       ${SRV_NAME} (${SRV_IP}) image: ${SRV_IMG}"
 echo "Client:       ${CLI_NAME} (${CLI_IP}) image: ${CLI_IMG}"
 echo "Subnet:       ${SUBNET}"
@@ -99,15 +104,33 @@ echo "=================================================="
 # Export KEEP_RES=1 to keep resources and print the teardown command.
 ukg_install_teardown_trap
 
+# Select the checksum configuration before the first image build. The
+# build script skips defconfig when build/.config already exists, so keep
+# that file in sync with the requested mode as well.
+make -C "${ROOT_DIR}/samples/gate-rss" defconfig
+if [ "${CSUM_MODE}" -eq 1 ]; then
+    sed -i \
+        -e 's/^# CONFIG_LIBGVE_TX_CHECKSUM is not set$/CONFIG_LIBGVE_TX_CHECKSUM=y/' \
+        -e 's/^# CONFIG_LIBGVE_RX_CHECKSUM is not set$/CONFIG_LIBGVE_RX_CHECKSUM=y/' \
+        "${ROOT_DIR}/samples/gate-rss/.config"
+else
+    sed -i \
+        -e 's/^CONFIG_LIBGVE_TX_CHECKSUM=y$/# CONFIG_LIBGVE_TX_CHECKSUM is not set/' \
+        -e 's/^CONFIG_LIBGVE_RX_CHECKSUM=y$/# CONFIG_LIBGVE_RX_CHECKSUM is not set/' \
+        "${ROOT_DIR}/samples/gate-rss/.config"
+fi
+cp "${ROOT_DIR}/samples/gate-rss/.config" \
+    "${ROOT_DIR}/samples/gate-rss/build/.config"
+
 # 1. Build and upload server image
 echo "[INFO] Building server image ${SRV_IMG}..."
 "${SCRIPT_DIR}/gcp_build_image.sh" "${ROOT_DIR}/samples/gate-rss" "${SRV_IMG}" \
-    "netdev.ip=${SRV_IP}/${NETMASK}:${GATEWAY} -- role=server ip=${SRV_IP}/${NETMASK} gw=${GATEWAY} queues=${RSS_PAIRS} flows=${RSS_FLOWS} pkts=${RSS_PKTS}"
+    "netdev.ip=${SRV_IP}/${NETMASK}:${GATEWAY} -- role=server ip=${SRV_IP}/${NETMASK} gw=${GATEWAY} queues=${RSS_PAIRS} flows=${RSS_FLOWS} pkts=${RSS_PKTS} csum=${CSUM_MODE}"
 
 # 2. Build and upload client image
 echo "[INFO] Building client image ${CLI_IMG}..."
 "${SCRIPT_DIR}/gcp_build_image.sh" "${ROOT_DIR}/samples/gate-rss" "${CLI_IMG}" \
-    "netdev.ip=${CLI_IP}/${NETMASK}:${GATEWAY} -- role=client peer=${SRV_IP} ip=${CLI_IP}/${NETMASK} gw=${GATEWAY} queues=${RSS_PAIRS} flows=${RSS_FLOWS} pkts=${RSS_PKTS}"
+    "netdev.ip=${CLI_IP}/${NETMASK}:${GATEWAY} -- role=client peer=${SRV_IP} ip=${CLI_IP}/${NETMASK} gw=${GATEWAY} queues=${RSS_PAIRS} flows=${RSS_FLOWS} pkts=${RSS_PKTS} csum=${CSUM_MODE}"
 
 # 3. Create internal firewall rule if missing.
 # The gate only moves UDP flow traffic to the echo port. The source
@@ -214,6 +237,17 @@ echo "[INFO] Polling serial console output for the RSS gate markers..."
 RSS_PASS=0
 FAIL_SEEN=0
 
+rss_gate_pass() {
+    if ! ukg_gate_rss_pass "${SRV_LOG}" "${CLI_LOG}" "${RSS_PAIRS}"; then
+        return 1
+    fi
+    if [ "${CSUM_MODE}" -eq 0 ]; then
+        return 0
+    fi
+    grep -aq 'GATE_CSUM_PASS role=server' "${SRV_LOG}" &&
+        grep -aq 'GATE_CSUM_PASS role=client' "${CLI_LOG}"
+}
+
 for i in $(seq 1 90); do
     sleep 3
 
@@ -221,7 +255,7 @@ for i in $(seq 1 90); do
 
     ukg_serial_capture "${CLI_NAME}" "${CLI_LOG}" || true
 
-    if ukg_gate_rss_pass "${SRV_LOG}" "${CLI_LOG}" "${RSS_PAIRS}"; then
+    if rss_gate_pass; then
         RSS_PASS=1
     fi
     if grep -aq "GATE_FAIL" "${SRV_LOG}" 2>/dev/null \
@@ -252,7 +286,7 @@ if [ "${RSS_PASS}" -eq 1 ]; then
     ukg_serial_capture "${SRV_NAME}" "${SRV_LOG}" || true
     ukg_serial_capture "${CLI_NAME}" "${CLI_LOG}" || true
     RSS_PASS=0
-    if ukg_gate_rss_pass "${SRV_LOG}" "${CLI_LOG}" "${RSS_PAIRS}"; then
+    if rss_gate_pass; then
         RSS_PASS=1
     fi
 fi
