@@ -1071,27 +1071,6 @@ static inline int gve_rx_refill_should_ring(uint32_t unnotified,
 	return unnotified >= thresh;
 }
 
-/* Enter recovery once. Return 1 when another recovery is active. */
-static inline int gve_recovery_enter(int *active)
-{
-	if (*active)
-		return 1;
-	*active = 1;
-	return 0;
-}
-
-static inline void gve_recovery_exit(int *active)
-{
-	*active = 0;
-}
-
-/* Return 1 when a reset completed during a command. */
-static inline int gve_recovery_generation_changed(uint32_t before,
-						 uint32_t after)
-{
-	return before != after;
-}
-
 /*
  * Decide whether the device reports an established link. Pass the
  * host-endian value of the big-endian BAR0 device_status register.
