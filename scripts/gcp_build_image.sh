@@ -136,9 +136,22 @@ grub-mkimage -O x86_64-efi -o "${STAGING_DIR}/EFI/BOOT/BOOTX64.EFI" \
     part_gpt part_msdos fat ext2 multiboot multiboot2 normal configfile serial terminfo search search_fs_file search_label efi_gop efi_uga all_video video video_fb gfxterm
 
 echo "[INFO] Creating FAT32 boot partition image..."
+# Large NetKraft kernels exceed the old fixed 63 MiB partition. Include
+# the kernel, initrd, GRUB modules, and 16 MiB of headroom, with a 64 MiB
+# minimum.
 PART_IMG="${BUILD_DIR}/part1.img"
+KERNEL_BYTES="$(stat -c %s "${KERNEL_BIN}")"
+INITRD_BYTES=0
+if [ -n "${INITRD_SRC}" ]; then
+    INITRD_BYTES="$(stat -c %s "${INITRD_SRC}")"
+fi
+PART_SIZE_MIB=$(( (KERNEL_BYTES + INITRD_BYTES + 16 * 1024 * 1024) / 1024 / 1024 + 1 ))
+if [ "${PART_SIZE_MIB}" -lt 64 ]; then
+    PART_SIZE_MIB=64
+fi
+PART_END_MIB=$((PART_SIZE_MIB + 1))
 rm -f "${PART_IMG}"
-truncate -s 63M "${PART_IMG}"
+truncate -s "${PART_SIZE_MIB}M" "${PART_IMG}"
 mkfs.vfat -F 32 -n "UKGBOOT" "${PART_IMG}" >/dev/null
 mcopy -i "${PART_IMG}" -s "${STAGING_DIR}"/* ::/
 
@@ -147,7 +160,7 @@ rm -f "${DISK_RAW}"
 truncate -s 10G "${DISK_RAW}"
 
 parted -s "${DISK_RAW}" mklabel msdos
-parted -s "${DISK_RAW}" mkpart primary fat32 1MiB 64MiB
+parted -s "${DISK_RAW}" mkpart primary fat32 1MiB "${PART_END_MIB}MiB"
 parted -s "${DISK_RAW}" set 1 boot on
 parted -s "${DISK_RAW}" set 1 esp on || true
 
