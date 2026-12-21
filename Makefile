@@ -1,7 +1,18 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Unikraft on Google Cloud Platform build and validation harness
 
-.PHONY: all prepare build test test-host lint clean teardown
+.PHONY: all prepare build test test-host test-sanitize format-check license-check lint clean teardown
+
+CC ?= cc
+CLANG_FORMAT ?= clang-format
+HOST_CFLAGS ?= -Wall -Wextra -Werror -std=c11 -D_POSIX_C_SOURCE=200809L
+
+# The legacy driver and sample sources predate a repository style file.
+# Keep this check focused on the new host-test sources instead of
+# rewriting those files in a separate formatting sweep.
+FORMAT_SRCS = tests/test_tfb_http.c tests/test_respq.c tests/tfb_http.h tests/tfb_respq.h
+LICENSE_SRCS = $(shell find drivers samples tests -type f \( -name '*.c' -o -name '*.h' \) -not -path '*/build/*' -not -path '*/.unikraft/*' | sort)
+LICENSE_BAD = $(shell grep -L "SPDX-License-Identifier: BSD-3-Clause" $(LICENSE_SRCS) 2>/dev/null)
 
 all: build
 
@@ -23,15 +34,35 @@ build: prepare test-host
 	@$(MAKE) -C samples/httpreply-mc -j$$(nproc)
 
 test-host:
-	@cc -Wall -Wextra -Werror -std=c11 -Idrivers/gve/include tests/test_gve.c -o /tmp/test_gve
+	@$(CC) $(HOST_CFLAGS) -Idrivers/gve/include tests/test_gve.c -o /tmp/test_gve
 	@/tmp/test_gve
 	@rm -f /tmp/test_gve
-	@cc -Wall -Wextra -Werror -std=c11 -Isamples/common tests/test_http_close.c -o /tmp/test_http_close
+	@$(CC) $(HOST_CFLAGS) -Isamples/common tests/test_http_close.c -o /tmp/test_http_close
 	@/tmp/test_http_close
 	@rm -f /tmp/test_http_close
+	@$(CC) $(HOST_CFLAGS) -Itests tests/test_tfb_http.c -o /tmp/test_tfb_http
+	@/tmp/test_tfb_http
+	@rm -f /tmp/test_tfb_http
+	@$(CC) $(HOST_CFLAGS) -Itests tests/test_respq.c -o /tmp/test_respq -pthread
+	@/tmp/test_respq
+	@rm -f /tmp/test_respq
 	@bash tests/test_evidence_store.sh
 	@bash tests/test_gate_logic.sh
 	@bash tests/test_ab_report.sh
+
+test-sanitize: HOST_CFLAGS += -O0 -g -fno-omit-frame-pointer -fsanitize=address,undefined
+test-sanitize: test-host
+
+format-check:
+	@$(CLANG_FORMAT) --dry-run --Werror $(FORMAT_SRCS)
+
+license-check:
+	@if [ -n "$(LICENSE_BAD)" ]; then \
+		echo "license-check: missing or wrong SPDX header:"; \
+		for f in $(LICENSE_BAD); do echo "  $$f"; done; \
+		exit 1; \
+	fi
+	@echo "license-check: $(words $(LICENSE_SRCS)) files carry BSD-3-Clause"
 
 lint:
 	@# Run from scripts/ so ShellCheck resolves the source= directives.

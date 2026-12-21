@@ -8,6 +8,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <errno.h>
 
 #define GVE_PCI_VENDOR_ID		0x1ae0
 #define GVE_PCI_DEVICE_ID		0x0042
@@ -411,6 +412,35 @@ union gve_adminq_command {
 	} __attribute__((packed));
 	uint8_t reserved[64];
 } __attribute__((packed));
+
+/* Injectable AdminQ wait operations for host tests and the driver. */
+struct gve_adminq_wait_ops {
+	uint32_t (*event_count)(void *arg);
+	int (*expired)(void *arg);
+	int (*timeout)(void *arg);
+};
+
+/*
+ * Wait for the event counter to reach target. A completed command wins
+ * over a deadline that expired in the same iteration. A timeout invokes
+ * the recovery callback once and returns -ETIMEDOUT.
+ */
+static inline int gve_adminq_wait(uint32_t target,
+				  const struct gve_adminq_wait_ops *ops,
+				  void *arg)
+{
+	if (!ops || !ops->event_count || !ops->expired)
+		return -EINVAL;
+	for (;;) {
+		if (ops->event_count(arg) == target)
+			return 0;
+		if (ops->expired(arg)) {
+			if (ops->timeout)
+				(void)ops->timeout(arg);
+			return -ETIMEDOUT;
+		}
+	}
+}
 
 /* GQI datapath descriptors (big-endian fields) */
 #define GVE_TXF_STD		0x00U
