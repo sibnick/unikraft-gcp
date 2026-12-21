@@ -1,0 +1,24 @@
+diff --git a/uknetdev.c b/uknetdev.c
+index a05fb6c..b6d1ddc 100644
+--- a/uknetdev.c
++++ b/uknetdev.c
+@@ -137,19 +137,6 @@ UK_CTASSERT((sizeof(struct lwip_netdev_data)) <= CONFIG_UK_NETDEV_SCRATCH_SIZE);
+ #define netif_to_uknetdev(nf) \
+ 	((struct uk_netdev *) (nf)->state)
+ 
+-/*
+- * TODO: report the real link state. The pinned unikraft 0.21 core
+- * exports no link-state getter in uk_netdev, so this stub always
+- * reports link up. The link-down branches in uknetdev_poll() and
+- * uknetdev_init() stay dormant with it. Drivers report link up at
+- * probe, so current devices match this value. Switch the body to a
+- * real uk_netdev link-state call when the core exports one.
+- */
+-static inline int uk_netdev_link_state_get(struct uk_netdev *dev __maybe_unused)
+-{
+-	return 1;
+-}
+-
+ #define UKNETDEV_TX_MAX_RETRIES 1000
+ 
+ #if CONFIG_LWIP_NOTHREADS && LWIP_PERCORE
