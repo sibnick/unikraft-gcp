@@ -88,8 +88,24 @@ export UKG_RUN
 # (Path B). The gate uses the same c3-standard-4 size that the RSS and
 # MC gates proved. The client is a cheap e2 host: curl ships with the
 # Ubuntu GCE image.
+UKG_BENCH="${UKG_BENCH:-0}"
+if [ "${UKG_BENCH}" != "0" ] && [ "${UKG_BENCH}" != "1" ]; then
+    echo "[ERROR] UKG_BENCH must be 0 or 1." >&2
+    exit 2
+fi
 MACHINE_TYPE="${MACHINE_TYPE:-c3-standard-4}"
-CLIENT_MACHINE="${UKG_CLIENT_MACHINE:-e2-small}"
+if [ "${UKG_BENCH}" = "1" ]; then
+    CLIENT_MACHINE="${UKG_CLIENT_MACHINE:-c3-standard-4}"
+    export ROOTFS_DIR="${APP_DIR}/bench-rootfs"
+else
+    CLIENT_MACHINE="${UKG_CLIENT_MACHINE:-e2-small}"
+fi
+WRK_THREADS="${UKG_WRK_THREADS:-8}"
+WRK_CONNS="${UKG_WRK_CONNS:-256}"
+WRK_DURATION="${UKG_WRK_DURATION:-45}"
+WRK_WARM="${UKG_WRK_WARM:-15}"
+WRK_COOLDOWN="${UKG_WRK_COOLDOWN:-30}"
+WRK_VERSION="${UKG_WRK_VERSION:-4.1.0-4build2}"
 UBUNTU_FAMILY="${UKG_UBUNTU_FAMILY:-ubuntu-2404-lts-amd64}"
 UBUNTU_PROJECT="${UKG_UBUNTU_PROJECT:-ubuntu-os-cloud}"
 UBUNTU_IMAGE="${UKG_UBUNTU_IMAGE:-}"
@@ -143,7 +159,11 @@ CLI_SCRIPT="$(ukg_mk_startup_script "${UKG_RUN}" cli)"
 
 # Evidence contract wiring, same as the other run scripts.
 # shellcheck disable=SC2034
-UKG_GATE="NGINX_NETKRAFT"
+if [ "${UKG_BENCH}" = "1" ]; then
+    UKG_GATE="NGINX_NETKRAFT_BENCH"
+else
+    UKG_GATE="NGINX_NETKRAFT"
+fi
 # shellcheck disable=SC2034
 UKG_EVIDENCE_LOG="${COMBINED_LOG}"
 UKG_TICKET="${UKG_TICKET:-c58abf025418}"
@@ -154,7 +174,11 @@ if [ -z "${GCP_PROJECT}" ] || [ -z "${GCP_ZONE}" ]; then
 fi
 
 echo "=================================================="
-echo "NetKraft nginx on GCP gVNIC Smoke Gate Run"
+if [ "${UKG_BENCH}" = "1" ]; then
+    echo "NetKraft nginx on GCP gVNIC wrk Benchmark Run"
+else
+    echo "NetKraft nginx on GCP gVNIC Smoke Gate Run"
+fi
 echo "Project:      ${GCP_PROJECT}"
 echo "Zone:         ${GCP_ZONE}"
 echo "Machine Type: ${MACHINE_TYPE} (client: ${CLIENT_MACHINE})"
@@ -165,6 +189,9 @@ echo "Gateway:      ${GATEWAY}"
 echo "Subnet:       ${SUBNET}"
 echo "Image:        family=${UBUNTU_FAMILY} project=${UBUNTU_PROJECT} image=${UBUNTU_IMAGE:-latest}"
 echo "Packages:     curl=${CURL_VERSION} libcurl4t64=${LIBCURL_VERSION}"
+if [ "${UKG_BENCH}" = "1" ]; then
+    echo "wrk:          -t${WRK_THREADS} -c${WRK_CONNS} -d${WRK_DURATION}s --latency"
+fi
 echo "Logs:         ${SRV_LOG} ${CLI_LOG} ${COMBINED_LOG}"
 echo "=================================================="
 
@@ -202,6 +229,61 @@ if [ -f "${BUILT_CONFIG}" ]; then
     fi
 fi
 
+# 2. Render the client startup script. The benchmark path uses wrk with
+# the ticket's warmup, cooldown, and measured profile.
+if [ "${UKG_BENCH}" = "1" ]; then
+cat >"${CLI_SCRIPT}" <<'CLI_EOF'
+#!/bin/bash
+# NetKraft nginx wrk benchmark client for GCP gVNIC (run @@RUN@@).
+exec > /dev/console 2>&1
+echo "NGINXBENCH start run=@@RUN@@ target=@@TARGET@@ threads=@@THREADS@@ connections=@@CONNS@@ duration=@@DURATION@@s"
+TARGET="@@TARGET@@"
+PORT=80
+READY=0
+for i in $(seq 1 90); do
+    if timeout 2 bash -c "exec 3<>/dev/tcp/${TARGET}/${PORT}" 2>/dev/null; then
+        READY=1
+        break
+    fi
+    sleep 2
+done
+if [ "${READY}" != "1" ]; then
+    echo "GATE_NGINX_BENCH_FAIL: target ${TARGET} port ${PORT} never accepted a connection"
+    poweroff
+    exit 1
+fi
+export DEBIAN_FRONTEND=noninteractive
+if ! apt-get update -qq -o Acquire::Retries=5; then
+    echo "GATE_NGINX_BENCH_FAIL: apt-get update failed"
+    poweroff
+    exit 1
+fi
+if ! apt-get install -y -qq -o Acquire::Retries=5 "wrk=@@WRK_VERSION@@"; then
+    echo "GATE_NGINX_BENCH_FAIL: could not install pinned wrk=@@WRK_VERSION@@"
+    poweroff
+    exit 1
+fi
+dpkg-query -W -f='PKG wrk ${Version}\n' wrk
+echo "WRK_WARM_BEGIN"
+wrk -t4 -c@@CONNS@@ -d@@WARM@@s "http://${TARGET}:${PORT}/" 2>&1 | tee /tmp/ukg-warm.txt
+echo "WRK_WARM_END"
+sleep @@COOLDOWN@@
+echo "WRK_MEASURE_BEGIN"
+wrk -t@@THREADS@@ -c@@CONNS@@ -d@@DURATION@@s --latency "http://${TARGET}:${PORT}/" 2>&1 | tee /tmp/ukg-wrk-report.txt
+echo "WRK_MEASURE_END"
+RPS=$(awk '/Requests\/sec:/ { v=$2 } END { print v }' /tmp/ukg-wrk-report.txt)
+if ! printf '%s' "${RPS}" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; then
+    echo "GATE_NGINX_BENCH_FAIL: no Requests/sec value in the wrk report"
+elif grep -E 'Socket errors:' /tmp/ukg-wrk-report.txt | grep -q '[1-9]'; then
+    echo "GATE_NGINX_BENCH_FAIL: wrk reported socket errors"
+elif grep -q 'Non-2xx responses:' /tmp/ukg-wrk-report.txt; then
+    echo "GATE_NGINX_BENCH_FAIL: wrk reported non-2xx responses"
+else
+    echo "GATE_NGINX_BENCH_PASS requests_sec=${RPS}"
+fi
+poweroff
+CLI_EOF
+else
 # 2. Render the curl client startup script. It is the nginx smoke
 # client from ticket 4ecf9dcedf, unchanged: HTTP 200 plus the test page
 # marker is GATE_NGINX_SMOKE_PASS.
@@ -267,6 +349,7 @@ else
 fi
 poweroff
 CLI_EOF
+fi
 sed -i \
     -e "s|@@RUN@@|$(ukg_escape_sed "${UKG_RUN}")|g" \
     -e "s|@@TARGET@@|$(ukg_escape_sed "${SRV_IP}")|g" \
@@ -276,6 +359,12 @@ sed -i \
     -e "s|@@UBUNTU_FAMILY@@|$(ukg_escape_sed "${UBUNTU_FAMILY}")|g" \
     -e "s|@@UBUNTU_PROJECT@@|$(ukg_escape_sed "${UBUNTU_PROJECT}")|g" \
     -e "s|@@UBUNTU_IMAGE@@|$(ukg_escape_sed "${UBUNTU_IMAGE}")|g" \
+    -e "s|@@THREADS@@|$(ukg_escape_sed "${WRK_THREADS}")|g" \
+    -e "s|@@CONNS@@|$(ukg_escape_sed "${WRK_CONNS}")|g" \
+    -e "s|@@DURATION@@|$(ukg_escape_sed "${WRK_DURATION}")|g" \
+    -e "s|@@WARM@@|$(ukg_escape_sed "${WRK_WARM}")|g" \
+    -e "s|@@COOLDOWN@@|$(ukg_escape_sed "${WRK_COOLDOWN}")|g" \
+    -e "s|@@WRK_VERSION@@|$(ukg_escape_sed "${WRK_VERSION}")|g" \
     "${CLI_SCRIPT}"
 
 # 3. Internal firewall rule. Open only what the gate needs: TCP 80 for
@@ -404,14 +493,18 @@ echo "[INFO] Polling serial console output for the NetKraft gate markers..."
 # HTTP 200 with the expected page. A stray marker cannot pass.
 ukg_nginx_netkraft_verdict() {
     grep -q "GATE_NETKRAFT_BOOT_PASS" "${SRV_LOG}" 2>/dev/null || return 1
-    grep -q "GATE_NGINX_SMOKE_PASS status=200 marker=ok" "${CLI_LOG}" 2>/dev/null || return 1
+    if [ "${UKG_BENCH}" = "1" ]; then
+        grep -q "GATE_NGINX_BENCH_PASS" "${CLI_LOG}" 2>/dev/null || return 1
+    else
+        grep -q "GATE_NGINX_SMOKE_PASS status=200 marker=ok" "${CLI_LOG}" 2>/dev/null || return 1
+    fi
     if grep -q "GATE_FAIL" "${CLI_LOG}" 2>/dev/null; then
         return 1
     fi
     if grep -q "GATE_FAIL" "${SRV_LOG}" 2>/dev/null; then
         return 1
     fi
-    if grep -q "GATE_NGINX_SMOKE_FAIL" "${CLI_LOG}" 2>/dev/null; then
+    if grep -q "GATE_NGINX_SMOKE_FAIL\|GATE_NGINX_BENCH_FAIL" "${CLI_LOG}" 2>/dev/null; then
         return 1
     fi
     return 0
@@ -438,9 +531,9 @@ for i in $(seq 1 120); do
 
     # A client FAIL marker is final: the client prints it and powers
     # off. Stop the poll early so the run reports fast on failure.
-    if grep -q "GATE_NGINX_SMOKE_FAIL" "${CLI_LOG}" 2>/dev/null; then
+    if grep -q "GATE_NGINX_SMOKE_FAIL\|GATE_NGINX_BENCH_FAIL" "${CLI_LOG}" 2>/dev/null; then
         echo ""
-        echo "[WARN] Client reported GATE_NGINX_SMOKE_FAIL. Stopping the poll."
+        echo "[WARN] Client reported a gate failure. Stopping the poll."
         break
     fi
 
@@ -482,10 +575,10 @@ cat "${CLI_LOG}" 2>/dev/null || true
 echo "------------------------------------"
 
 if [ "${GATE_PASS}" -eq 1 ]; then
-    echo "[PASS] Gate NGINX_NETKRAFT completed: NetKraft initialized and curl GET / returned 200."
+    echo "[PASS] Gate ${UKG_GATE} completed successfully."
     exit 0
 else
-    echo "[FAIL] Missing NetKraft or nginx gate markers in serial console output!" >&2
+    echo "[FAIL] Missing ${UKG_GATE} markers in serial console output!" >&2
     echo "GATE_PASS=${GATE_PASS}" >&2
     echo "The teardown trap now deletes this run's resources. Export KEEP_RES=1 before the next run to keep them." >&2
     exit 1
