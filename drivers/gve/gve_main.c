@@ -1242,7 +1242,7 @@ static int gve_configure_resources(struct gve_device *gdev)
 	 */
 	ntfy_want = 2U * (gdev->queue_pairs ? gdev->queue_pairs : 1U);
 	if (gdev->num_event_counters < ntfy_want) {
-		printf("GATE_FAIL: gve device reports %u event counters, need at least %u for %u queue pairs\n",
+		uk_pr_err("GATE_FAIL: gve device reports %u event counters, need at least %u for %u queue pairs\n",
 		       (unsigned int)gdev->num_event_counters,
 		       (unsigned int)ntfy_want,
 		       (unsigned int)(ntfy_want / 2U));
@@ -1854,7 +1854,7 @@ static void gve_msix_report_events(struct gve_device *gdev,
 	if (uk_exchange_n(&gdev->msix_marker_done, claimed) == 0U) {
 		uk_pr_info("gve: RX MSI-X events q=%u events=%u\n",
 			   rxq->qid, ev);
-		printf("GATE_GVE_MSIX_PASS vector=%u q=%u\n",
+		uk_pr_info("GATE_GVE_MSIX_PASS vector=%u q=%u\n",
 		       gdev->msix_msg_data[rxq->ntfy_id],
 		       rxq->qid);
 	}
@@ -2366,7 +2366,7 @@ static struct uk_netdev_tx_queue *gve_netdev_txq_configure(
 	 */
 	txq->db_idx = bswap32(txq->q_resources->db_index);
 	if (!gve_doorbell_in_range(txq->db_idx, gdev->bar2_size)) {
-		printf("GATE_FAIL: gve TX doorbell index %u out of range (bar2_size=%llu)\n",
+		uk_pr_err("GATE_FAIL: gve TX doorbell index %u out of range (bar2_size=%llu)\n",
 		       txq->db_idx, (unsigned long long)gdev->bar2_size);
 		rc = -EIO;
 		goto err_destroy;
@@ -2704,7 +2704,7 @@ static struct uk_netdev_rx_queue *gve_netdev_rxq_configure(
 	 */
 	rxq->db_idx = bswap32(rxq->q_resources->db_index);
 	if (!gve_doorbell_in_range(rxq->db_idx, gdev->bar2_size)) {
-		printf("GATE_FAIL: gve RX doorbell index %u out of range (bar2_size=%llu)\n",
+		uk_pr_err("GATE_FAIL: gve RX doorbell index %u out of range (bar2_size=%llu)\n",
 		       rxq->db_idx, (unsigned long long)gdev->bar2_size);
 		rc = -EIO;
 		goto err_destroy;
@@ -2766,7 +2766,7 @@ static int gve_netdev_start(struct uk_netdev *dev)
 		 */
 		if (!gve_doorbell_in_range(tx_db_idx, gdev->bar2_size) ||
 		    !gve_doorbell_in_range(rx_db_idx, gdev->bar2_size)) {
-			printf("GATE_FAIL: gve doorbell index out of range at start: q=%u tx=%u rx=%u bar2_size=%llu\n",
+			uk_pr_err("GATE_FAIL: gve doorbell index out of range at start: q=%u tx=%u rx=%u bar2_size=%llu\n",
 			       q, tx_db_idx, rx_db_idx,
 			       (unsigned long long)gdev->bar2_size);
 			return -EIO;
@@ -2816,7 +2816,7 @@ static int gve_netdev_start(struct uk_netdev *dev)
 		__asm__ __volatile__("pause" ::: "memory");
 	}
 	if (!link_up) {
-		printf("GATE_FAIL: gve link is down, device_status=0x%08x\n",
+		uk_pr_err("GATE_FAIL: gve link is down, device_status=0x%08x\n",
 		       dev_status);
 		return -ENOLINK;
 	}
@@ -2831,9 +2831,9 @@ static int gve_netdev_start(struct uk_netdev *dev)
 	if (gdev->recovery_rc != 0)
 		return gdev->recovery_rc;
 	if (!gdev->suppress_gate_markers) {
-		printf("========================================\n");
-		printf("GATE_GVE_PASS\n");
-		printf("========================================\n");
+		uk_pr_info("========================================\n");
+		uk_pr_info("GATE_GVE_PASS\n");
+		uk_pr_info("========================================\n");
 	}
 	gdev->running = 1;
 	return 0;
@@ -3710,14 +3710,14 @@ static int gve_add_dev(struct pci_device *pdev)
 	 */
 	if (!gve_bar_fits_window(bar0_paddr, gdev->bar0_size) ||
 	    gdev->bar0_size < sizeof(struct gve_registers)) {
-		printf("GATE_FAIL: gve BAR0 unusable paddr=0x%llx size=%llu\n",
+		uk_pr_err("GATE_FAIL: gve BAR0 unusable paddr=0x%llx size=%llu\n",
 		       (unsigned long long)bar0_paddr,
 		       (unsigned long long)gdev->bar0_size);
 		rc = -ENODEV;
 		goto err;
 	}
 	if (!gve_bar_fits_window(bar2_paddr, gdev->bar2_size)) {
-		printf("GATE_FAIL: gve BAR2 unusable paddr=0x%llx size=%llu\n",
+		uk_pr_err("GATE_FAIL: gve BAR2 unusable paddr=0x%llx size=%llu\n",
 		       (unsigned long long)bar2_paddr,
 		       (unsigned long long)gdev->bar2_size);
 		rc = -ENODEV;
@@ -3726,14 +3726,14 @@ static int gve_add_dev(struct pci_device *pdev)
 
 	reg_bar0 = (volatile struct gve_registers *)gve_map_bar(bar0_paddr, 0);
 	if (!reg_bar0) {
-		printf("GATE_FAIL: gve BAR0 mapping failed\n");
+		uk_pr_err("GATE_FAIL: gve BAR0 mapping failed\n");
 		rc = -ENOMEM;
 		goto err;
 	}
 	mapped_bar0 = 1;
 	db_bar2 = (volatile uint32_t *)gve_map_bar(bar2_paddr, 1);
 	if (!db_bar2) {
-		printf("GATE_FAIL: gve BAR2 mapping failed\n");
+		uk_pr_err("GATE_FAIL: gve BAR2 mapping failed\n");
 		rc = -ENOMEM;
 		goto err;
 	}
@@ -3782,7 +3782,7 @@ static int gve_add_dev(struct pci_device *pdev)
 	/* Allocate 4096-byte aligned Admin Queue page */
 	adminq = uk_memalign(drv_alloc, GVE_PAGE_SIZE, GVE_PAGE_SIZE);
 	if (!adminq) {
-		printf("GATE_FAIL: gve adminq allocation failed\n");
+		uk_pr_err("GATE_FAIL: gve adminq allocation failed\n");
 		rc = -ENOMEM;
 		goto err;
 	}
@@ -3790,7 +3790,7 @@ static int gve_add_dev(struct pci_device *pdev)
 	gdev->adminq = adminq;
 	rc = gve_dma_map(adminq, GVE_PAGE_SIZE, &adminq_paddr);
 	if (rc != 0) {
-		printf("GATE_FAIL: gve adminq has no usable DMA address (%d)\n",
+		uk_pr_err("GATE_FAIL: gve adminq has no usable DMA address (%d)\n",
 		       rc);
 		goto err;
 	}
@@ -3814,7 +3814,7 @@ static int gve_add_dev(struct pci_device *pdev)
 	/* Issue VERIFY_DRIVER_COMPATIBILITY (0xF) advertising all queue formats */
 	drv_info = uk_memalign(drv_alloc, GVE_PAGE_SIZE, GVE_PAGE_SIZE);
 	if (!drv_info) {
-		printf("GATE_FAIL: gve driver_info allocation failed\n");
+		uk_pr_err("GATE_FAIL: gve driver_info allocation failed\n");
 		rc = -ENOMEM;
 		goto err;
 	}
@@ -3848,7 +3848,7 @@ static int gve_add_dev(struct pci_device *pdev)
 		bswap64(sizeof(*drv_info));
 	rc = gve_dma_map(drv_info, sizeof(*drv_info), &drv_info_dma);
 	if (rc != 0) {
-		printf("GATE_FAIL: gve driver_info has no usable DMA address (%d)\n",
+		uk_pr_err("GATE_FAIL: gve driver_info has no usable DMA address (%d)\n",
 		       rc);
 		goto err;
 	}
@@ -3868,7 +3868,7 @@ static int gve_add_dev(struct pci_device *pdev)
 	/* Issue DESCRIBE_DEVICE (0x1) */
 	desc_buf = uk_memalign(drv_alloc, GVE_PAGE_SIZE, GVE_PAGE_SIZE);
 	if (!desc_buf) {
-		printf("GATE_FAIL: gve desc_buf allocation failed\n");
+		uk_pr_err("GATE_FAIL: gve desc_buf allocation failed\n");
 		rc = -ENOMEM;
 		goto err;
 	}
@@ -3876,7 +3876,7 @@ static int gve_add_dev(struct pci_device *pdev)
 
 	rc = gve_dma_map(desc_buf, GVE_PAGE_SIZE, &desc_dma);
 	if (rc != 0) {
-		printf("GATE_FAIL: gve desc_buf has no usable DMA address (%d)\n",
+		uk_pr_err("GATE_FAIL: gve desc_buf has no usable DMA address (%d)\n",
 		       rc);
 		goto err;
 	}
@@ -3892,7 +3892,7 @@ static int gve_add_dev(struct pci_device *pdev)
 	if (rc == -ETIMEDOUT)
 		cmd_may_run = 1;
 	if (rc != 0) {
-		printf("GATE_FAIL: DESCRIBE_DEVICE failed with status=0x%x\n",
+		uk_pr_err("GATE_FAIL: DESCRIBE_DEVICE failed with status=0x%x\n",
 		       cmd_status);
 		goto err;
 	}
@@ -4094,7 +4094,7 @@ static int gve_add_dev(struct pci_device *pdev)
 	 * path exists.
 	 */
 	if (gdev->queue_format == GVE_QUEUE_FORMAT_UNSPECIFIED) {
-		printf("GATE_FAIL: gve no supported queue format (dqo_qpl=%d not implemented)\n",
+		uk_pr_err("GATE_FAIL: gve no supported queue format (dqo_qpl=%d not implemented)\n",
 		       gdev->has_dqo_qpl);
 		rc = -ENODEV;
 		goto err;
@@ -4111,7 +4111,7 @@ static int gve_add_dev(struct pci_device *pdev)
 	 */
 	if (!gve_ring_size_valid(gdev->tx_desc_cnt) ||
 	    !gve_ring_size_valid(gdev->rx_desc_cnt)) {
-		printf("GATE_FAIL: gve invalid ring size tx=%u rx=%u\n",
+		uk_pr_err("GATE_FAIL: gve invalid ring size tx=%u rx=%u\n",
 		       gdev->tx_desc_cnt, gdev->rx_desc_cnt);
 		rc = -EINVAL;
 		goto err;
@@ -4119,14 +4119,14 @@ static int gve_add_dev(struct pci_device *pdev)
 	if (gdev->queue_format == GVE_DQO_RDA_FORMAT &&
 	    (!gve_ring_size_valid(gdev->tx_comp_ring_entries) ||
 	     !gve_ring_size_valid(gdev->rx_buff_ring_entries))) {
-		printf("GATE_FAIL: gve invalid DQO ring size tx_comp=%u rx_buff=%u\n",
+		uk_pr_err("GATE_FAIL: gve invalid DQO ring size tx_comp=%u rx_buff=%u\n",
 		       gdev->tx_comp_ring_entries, gdev->rx_buff_ring_entries);
 		rc = -EINVAL;
 		goto err;
 	}
 
 	if (gdev->mtu == 0) {
-		printf("GATE_FAIL: gve invalid MTU 0\n");
+		uk_pr_err("GATE_FAIL: gve invalid MTU 0\n");
 		rc = -EINVAL;
 		goto err;
 	}
@@ -4165,7 +4165,7 @@ static int gve_add_dev(struct pci_device *pdev)
 
 	rc = uk_netdev_drv_register(&gdev->netdev, drv_alloc, DRIVER_NAME);
 	if (rc < 0) {
-		printf("GATE_FAIL: uk_netdev_drv_register failed rc=%d\n", rc);
+		uk_pr_err("GATE_FAIL: uk_netdev_drv_register failed rc=%d\n", rc);
 		goto err;
 	}
 	uk_pr_info("gve: Registered uk_netdev id=%d (%s)\n", rc, DRIVER_NAME);
@@ -4176,9 +4176,9 @@ static int gve_add_dev(struct pci_device *pdev)
 	 * GATE_FAIL can follow this marker in the same probe. Ticket
 	 * 06ea1706a7.
 	 */
-	printf("========================================\n");
-	printf("GATE_GVE_ADMINQ_PASS\n");
-	printf("========================================\n");
+	uk_pr_info("========================================\n");
+	uk_pr_info("GATE_GVE_ADMINQ_PASS\n");
+	uk_pr_info("========================================\n");
 
 	/*
 	 * The driver info and device descriptor only served the
