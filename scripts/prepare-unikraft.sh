@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Prepare the Unikraft core from the owner fork (github.com/sibnick/unikraft,
 # branch integration/smp-scalability), pinned at commit
-# 4909fbc09777f0786107f12e9baec69dcab1f9ca. The fork carries the former
+# b89b6518ed996b9c0887911c9e5d90f8e6068a74. The fork carries the former
 # patches/0001-0007 core patch set as committed history on top of upstream
 # staging, so no patch step runs for the core any more. Fetch by commit
 # hash, same discipline as the other pins. The former 0.21 core patch set is
@@ -29,7 +29,7 @@ UK_DEST="${ROOT_DIR}/.unikraft/unikraft"
 # Owner fork of unikraft. Branch integration/smp-scalability; the hash below is
 # its tip at the time of the fork migration. Push new work to the branch, then
 # update this hash.
-UK_COMMIT="4909fbc09777f0786107f12e9baec69dcab1f9ca"
+UK_COMMIT="b89b6518ed996b9c0887911c9e5d90f8e6068a74"
 UK_URL="git@github.com:sibnick/unikraft.git"
 
 LWIP_DEST="${ROOT_DIR}/.unikraft/libs/lwip"
