@@ -13,7 +13,7 @@ deferred. The current platform is x86_64 KVM on Google Cloud.
 
 | Phase | Status | Work and evidence |
 | :-- | :-- | :-- |
-| Core pin and compatibility | Complete | `integration/smp-scalability` at `4909fbc09777f0786107f12e9baec69dcab1f9ca`, with the approved lwIP link-state patch |
+| Core pin and compatibility | Complete | `integration/smp-scalability` at `b89b6518ed996b9c0887911c9e5d90f8e6068a74`, with the approved lwIP link-state patch |
 | GVE controls and lifecycle | Complete | Queue, RSS, MSI-X, reporting, stop, and recovery operations |
 | Reliability and recovery | Complete | Guarded reset, generation-safe cleanup, and queue rebuild |
 | AP boot and multicore | Complete | BSP pre-allocation, failed-AP cleanup, and scheduler mapping |
